@@ -2,7 +2,6 @@ package version
 
 import (
 	"cmp"
-	"fmt"
 	"math"
 	"strconv"
 	"strings"
@@ -21,7 +20,8 @@ var (
 	}
 	prereleases = []string{
 		"", "alpha.0", "alpha.1", "alpha.10", "beta.0", "beta.9", "rc.0", "rc.2",
-		"alpha", "alpha.1.2", "dev.3", "0", "1.x", "x-y.1",
+		"alpha", "alpha.1.2", "dev.3", "0", "1.x", "x-y.1", "alpha.-1",
+		"rc.9223372036854775807", "rc.18446744073709551614", "rc.18446744073709551615",
 	}
 )
 
@@ -81,8 +81,8 @@ func compare(a, b Version) int {
 	}
 	as, bs := strings.Split(a.Prerelease, "."), strings.Split(b.Prerelease, ".")
 	for i := range min(len(as), len(bs)) {
-		x, errX := strconv.Atoi(as[i])
-		y, errY := strconv.Atoi(bs[i])
+		x, errX := strconv.ParseUint(as[i], 10, 64)
+		y, errY := strconv.ParseUint(bs[i], 10, 64)
 		var c int
 		switch {
 		case errX == nil && errY == nil:
@@ -124,6 +124,11 @@ func TestBump(t *testing.T) {
 		},
 		"1.2.3-alpha": {BumpPrereleaseAlpha: "1.2.4-alpha.0", BumpRelease: "1.2.3"},
 		"1.2.3-dev.7": {BumpPrereleaseAlpha: "1.2.3-alpha.0"},
+		// semver compares "-1" as text, which sorts after every number.
+		"1.2.3-alpha.-1":                {BumpPrereleaseAlpha: "1.2.4-alpha.0"},
+		"1.2.3-rc.9223372036854775807":  {BumpPrereleaseRC: "1.2.3-rc.9223372036854775808"},
+		"1.2.3-rc.18446744073709551615": {BumpPrereleaseRC: "1.2.4-rc.0"},
+		"1.2.3-rc.18446744073709551616": {BumpPrereleaseRC: "1.2.4-rc.0"},
 	}
 	for from, bumps := range cases {
 		for bump, want := range bumps {
@@ -155,16 +160,17 @@ func TestBumpIncreases(t *testing.T) {
 		BumpPrereleaseAlpha: "alpha", BumpPrereleaseBeta: "beta", BumpPrereleaseRC: "rc",
 	}
 	for _, v := range versions() {
-		_, number, _ := strings.Cut(v.Prerelease, ".")
-		_, err := strconv.Atoi(number)
+		_, text, _ := strings.Cut(v.Prerelease, ".")
+		number, err := strconv.ParseUint(text, 10, 64)
 		typed := err == nil
 		for bump, name := range bumpNames {
 			preType, isPrerelease := order[bump]
+			toNextPatch := !typed || v.PrereleaseType() == preType && number == maxNumber
 			var exception string
 			switch {
 			case bump == BumpMajor && v.Major == maxNumber,
 				bump == BumpMinor && v.Minor == maxNumber,
-				(bump == BumpPatch || isPrerelease && !typed) && v.Patch == maxNumber:
+				(bump == BumpPatch || isPrerelease && toNextPatch) && v.Patch == maxNumber:
 				exception = "the number overflows"
 			case bump == BumpRelease && v.Prerelease == "":
 				exception = "a stable version is already released"
@@ -184,19 +190,4 @@ func TestBumpIncreases(t *testing.T) {
 			)
 		}
 	}
-}
-
-// Atoi accepts a sign, but semver compares "-1" as text, which sorts after numbers.
-func TestCounterexample_NegativePrereleaseNumberGoesBackwards(t *testing.T) {
-	v := mustParse(t, "1.0.0-alpha.-1")
-	next := Bump(v, BumpPrereleaseAlpha)
-	assert.Equal(t, "1.0.0-alpha.0", next.String())
-	assert.True(t, next.LessThan(v))
-}
-
-func TestCounterexample_PrereleaseNumberOverflows(t *testing.T) {
-	next := Bump(mustParse(t, fmt.Sprintf("1.0.0-rc.%d", math.MaxInt64)), BumpPrereleaseRC)
-	_, err := Parse(next.String())
-	assert.NoError(t, err)
-	assert.Equal(t, fmt.Sprintf("rc.%d", math.MinInt64), next.Prerelease)
 }

@@ -91,7 +91,8 @@ func smtPrerelease(pre string) string {
 		return "stable"
 	}
 	preType, number, _ := strings.Cut(pre, ".")
-	if _, err := strconv.Atoi(number); err != nil {
+	n, err := strconv.ParseUint(number, 10, 64)
+	if err != nil {
 		return untyped
 	}
 	rank := map[string]string{
@@ -101,5 +102,5 @@ func smtPrerelease(pre string) string {
 		"rc":    "2.0",
 		"x-y":   "3.0",
 	}
-	return fmt.Sprintf("(typed %s %s)", rank[preType], number)
+	return fmt.Sprintf("(typed %s #x%016x)", rank[preType], n)
 }

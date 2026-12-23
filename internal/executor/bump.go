@@ -60,9 +60,12 @@ func Execute(ctx context.Context, req Request) (*Result, error) {
 		req.PreTagHooks, req.PostTagHooks, req.PostPushHooks = nil, nil, nil
 	}
 
-	previous, _, err := req.Repository.LatestVersion(req.Prefix)
+	previous, tag, err := req.Repository.LatestVersion(req.Prefix)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get latest tag: %w", err)
+	}
+	if req.BumpType == version.BumpRelease && tag != nil && previous.Prerelease == "" {
+		return nil, fmt.Errorf("there is nothing to release: %s is not a prerelease", tag.Name)
 	}
 	next, err := nextVersion(previous, req.BumpType, req.CustomVersion)
 	if err != nil {

@@ -39,6 +39,10 @@ var packageManagerPaths = []string{
 	"/snap/",            // Snap
 }
 
+// pseudoVersion matches the prerelease that Go gives to a build of a commit without a tag,
+// for example in 1.2.4-0.20260101000000-abcdefabcdef.
+var pseudoVersion = regexp.MustCompile(`(^|^0\.|\.0\.)\d{14}-[0-9a-f]{12}$`)
+
 // updater replaces the running binary with the latest GitHub release.
 type updater struct {
 	current   string
@@ -99,7 +103,8 @@ func (u *updater) run(cmd *cobra.Command) error {
 	out := cmd.OutOrStdout()
 
 	current, err := version.Parse(u.current)
-	if err != nil { // "unknown", "(devel)" and the like
+	// Parse fails for "unknown", "(devel)" and the like. Go adds "+dirty" for changes.
+	if err != nil || pseudoVersion.MatchString(current.Prerelease) || current.Metadata == "dirty" {
 		fmt.Fprintf(out, "Self-update is not available for development builds.\n"+
 			"Install a released binary from https://github.com/%s/releases,\n"+
 			"or run: go install github.com/%s/cmd/bumpkin@latest\n", repoPath, repoPath)
