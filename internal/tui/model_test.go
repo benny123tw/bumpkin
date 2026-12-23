@@ -465,6 +465,12 @@ func TestFastTyping(t *testing.T) {
 		}
 	}
 
+	// Quitting ends the burst, so the y does not start a release.
+	quit := newUI(executor.Request{}, "1.2.3", 1, 30)
+	quit.press("enter")
+	quit.send(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("qy")})
+	assert.Equal(t, stateConfirm, quit.state)
+
 	// Pasted text is no key press, and the version input takes all characters at once.
 	u := newUI(executor.Request{}, "1.2.3", 1, 30)
 	u.send(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("jj"), Paste: true})

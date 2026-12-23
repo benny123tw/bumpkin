@@ -201,18 +201,21 @@ func (m *Model) showRepository(msg repoLoadedMsg) {
 	m.state = stateVersionSelect
 }
 
-// handleKeys splits characters that were typed so fast that they arrive as one message.
+// handleKeys splits characters that were typed so fast that they arrive as one message. A
+// key that quits or starts the release is the last one.
 func (m Model) handleKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if msg.Paste || len(msg.Runes) < 2 || m.state == stateCustomInput {
 		return m.handleKey(msg)
 	}
 	var model tea.Model = m
-	cmds := make([]tea.Cmd, len(msg.Runes))
-	for i, r := range msg.Runes {
+	var cmd tea.Cmd
+	for _, r := range msg.Runes {
 		key := tea.KeyMsg{Type: msg.Type, Runes: []rune{r}, Alt: msg.Alt}
-		model, cmds[i] = model.(Model).handleKey(key)
+		if model, cmd = model.(Model).handleKey(key); cmd != nil {
+			break
+		}
 	}
-	return model, tea.Batch(cmds...)
+	return model, cmd
 }
 
 func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
