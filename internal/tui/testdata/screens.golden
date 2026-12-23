@@ -256,6 +256,19 @@ please wait...
 
 
 Press any key to exit
+=== done dry run
+🎃 bumpkin
+
+  DRY RUN
+
+✓ Dry run, nothing was changed
+
+  Would tag:   v1.2.4
+  Commit:      abcdabc
+  Would push:  origin
+
+
+Press any key to exit
 === failed
 🎃 bumpkin
 

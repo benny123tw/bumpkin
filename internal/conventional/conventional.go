@@ -25,7 +25,7 @@ var (
 func RecommendBump(messages []string) version.BumpType {
 	bump := version.BumpPatch
 	for _, message := range messages {
-		commitType, breaking := parse(message)
+		commitType, breaking := Parse(message)
 		if breaking {
 			return version.BumpMajor
 		}
@@ -36,9 +36,9 @@ func RecommendBump(messages []string) version.BumpType {
 	return bump
 }
 
-// parse returns the lowercase commit type, or "" if it is not a known type, and
+// Parse returns the lowercase commit type, or "" if it is not a known type, and
 // whether the commit is a breaking change.
-func parse(message string) (commitType string, breaking bool) {
+func Parse(message string) (commitType string, breaking bool) {
 	header, body, _ := strings.Cut(message, "\n")
 	if match := headerPattern.FindStringSubmatch(strings.TrimSpace(header)); match != nil {
 		if t := strings.ToLower(match[1]); slices.Contains(knownTypes, t) {

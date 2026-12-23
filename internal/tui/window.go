@@ -20,6 +20,11 @@ func (w *window) scrollTo(offset, length int) {
 	w.offset = min(max(offset, 0), max(length-w.height, 0))
 }
 
+// show scrolls as little as possible to make the given line visible.
+func (w *window) show(line, length int) {
+	w.scrollTo(min(max(w.offset, line-w.height+1), line), length)
+}
+
 func (w window) view(length int, renderLine func(i int) string) string {
 	var lines []string
 	for i := w.offset; i < min(w.offset+w.height, length); i++ {
@@ -45,14 +50,32 @@ func newHookPane(width, height int) *hookPane {
 	return p
 }
 
-func (p *hookPane) resize(width, height int) { p.width, p.height = width, height-2 }
+func (p *hookPane) resize(width, height int) {
+	atEnd := p.atEnd()
+	p.width, p.height = width, height-2
+	p.follow(atEnd)
+}
 
 func (p *hookPane) clear() { p.lines, p.offset = nil, 0 }
 
+// add appends a line. The pane follows the output unless the user has scrolled up.
 func (p *hookPane) add(line hooks.OutputLine) {
+	atEnd := p.atEnd()
 	p.lines = append(p.lines, line)
-	p.lines = p.lines[max(len(p.lines)-maxHookLines, 0):]
-	p.scrollTo(len(p.lines), len(p.lines))
+	dropped := max(len(p.lines)-maxHookLines, 0)
+	p.lines = p.lines[dropped:]
+	p.offset -= dropped
+	p.follow(atEnd)
+}
+
+func (p *hookPane) atEnd() bool { return p.offset >= len(p.lines)-p.height }
+
+// follow scrolls to the end if asked to, and else keeps the visible lines.
+func (p *hookPane) follow(toEnd bool) {
+	if toEnd {
+		p.offset = len(p.lines)
+	}
+	p.scrollTo(p.offset, len(p.lines))
 }
 
 func (p *hookPane) scroll(key string) {
@@ -64,10 +87,8 @@ func (p *hookPane) scroll(key string) {
 		p.scrollTo(offset-p.height/2, len(p.lines))
 	case keyDown, "j":
 		p.scrollTo(offset+1, len(p.lines))
-		p.offset = max(p.offset, offset)
 	case "ctrl+d":
 		p.scrollTo(offset+p.height/2, len(p.lines))
-		p.offset = max(p.offset, offset)
 	}
 }
 

@@ -8,6 +8,7 @@ import (
 
 	"github.com/charmbracelet/lipgloss"
 
+	"github.com/benny123tw/bumpkin/internal/conventional"
 	"github.com/benny123tw/bumpkin/internal/git"
 	"github.com/benny123tw/bumpkin/internal/version"
 )
@@ -74,15 +75,29 @@ func (m Model) versionSelectView() string {
 		versionStyle.Width(width).Render(versions)
 }
 
-// headerPattern captures the type, the "!" and the description of a commit subject.
-var headerPattern = regexp.MustCompile(`^(\w+)(!)?(?:\([^)]*\))?:\s*(.*)$`)
+// headerPattern captures the type and the description of a commit subject.
+var headerPattern = regexp.MustCompile(`^(\w+)(?:\([^)]*\))?!?:\s*(.*)$`)
+
+// parseHeader returns the type of a commit, if it has one, and the rest of the subject. The
+// commit is breaking if it makes bumpkin recommend a major version.
+func parseHeader(commit *git.Commit) (commitType, text string, breaking bool) {
+	text = strings.TrimSuffix(commit.Subject, "\r")
+	if match := headerPattern.FindStringSubmatch(text); match != nil {
+		commitType, text = match[1], match[2]
+	}
+	_, breaking = conventional.Parse(commit.Message)
+	return commitType, text, breaking
+}
 
 func commitLine(commit *git.Commit, selected bool) string {
 	line := hashStyle.Render(shortHash(commit.Hash)) + "  "
-	text := strings.TrimSuffix(commit.Subject, "\r")
-	if match := headerPattern.FindStringSubmatch(text); match != nil {
-		line += commitTypeStyle(match[1], match[2] == "!").Render(match[1]) + " : "
-		text = match[3]
+	commitType, text, breaking := parseHeader(commit)
+	label := commitType
+	if breaking {
+		label += "!"
+	}
+	if label != "" {
+		line += commitTypeStyle(commitType, breaking).Render(label) + " : "
 	}
 	if strings.TrimSpace(text) == "" {
 		text = "(no message)"
@@ -106,13 +121,16 @@ func (m Model) commitDetailView(commit *git.Commit) string {
 		sb.WriteString(mutedStyle.Render("Date:   "+date) + "\n")
 	}
 	sb.WriteString("\n")
-	if match := headerPattern.FindStringSubmatch(commit.Subject); match != nil {
-		breaking := match[2] == "!"
-		sb.WriteString(commitTypeStyle(match[1], breaking).Render(match[1]))
-		if breaking {
-			sb.WriteString(" " + breakingStyle.Render("BREAKING"))
-		}
-		sb.WriteString("\n\n")
+	commitType, _, breaking := parseHeader(commit)
+	var labels []string
+	if commitType != "" {
+		labels = append(labels, commitTypeStyle(commitType, breaking).Render(commitType))
+	}
+	if breaking {
+		labels = append(labels, breakingStyle.Render("BREAKING"))
+	}
+	if len(labels) > 0 {
+		sb.WriteString(strings.Join(labels, " ") + "\n\n")
 	}
 	sb.WriteString(textStyle.Render(commit.Subject) + "\n")
 	if commit.Message != "" && commit.Message != commit.Subject {
@@ -233,12 +251,16 @@ func (m Model) cancelHint() string {
 func (m Model) cancelArmed() bool { return time.Since(m.cancelPressed) < 3*time.Second }
 
 func (m Model) doneView() string {
+	title, created, pushed := " Success!", "Created tag:", "Pushed to:  "
+	if m.config.DryRun {
+		title, created, pushed = " Dry run, nothing was changed", "Would tag:  ", "Would push: "
+	}
 	var sb strings.Builder
-	sb.WriteString(successStyle.Render(iconCheck+" Success!") + "\n\n")
-	fmt.Fprintf(&sb, "  Created tag: %s\n", accentStyle.Render(m.tagName))
+	sb.WriteString(successStyle.Render(iconCheck+title) + "\n\n")
+	fmt.Fprintf(&sb, "  %s %s\n", created, accentStyle.Render(m.tagName))
 	fmt.Fprintf(&sb, "  Commit:      %s\n", hashStyle.Render(shortHash(m.commitHash)))
 	if m.pushed {
-		fmt.Fprintf(&sb, "  Pushed to:   %s\n", m.config.Remote)
+		fmt.Fprintf(&sb, "  %s %s\n", pushed, m.config.Remote)
 	} else {
 		fmt.Fprintf(&sb, "  Push:        %s\n", warningStyle.Render("skipped"))
 	}

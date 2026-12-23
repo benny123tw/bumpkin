@@ -213,6 +213,7 @@ func (m *Model) resize(width, height int) {
 	if available := m.availableHeight(); available > 0 {
 		m.commitsPane.width = width - 2
 		m.commitsPane.height = max(available*30/100, 3) - 2
+		m.commitsPane.show(m.selectedCommit, len(m.commits))
 	}
 	if m.hookPane != nil {
 		m.hookPane.resize(m.hookPaneSize())
@@ -268,13 +269,15 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if m.state == stateExecuting || m.state == stateExecutingHooks || m.state == statePushing {
 			return m, nil
 		}
-		return m, tea.Quit
+		if m.state != stateCustomInput { // There it can be part of the version
+			return m, tea.Quit
+		}
 	case "esc":
 		switch {
 		case m.showingDetail:
 			m.showingDetail = false
 		case m.state == stateCustomInput:
-			m.state = stateVersionSelect
+			m.err, m.state = nil, stateVersionSelect
 			m.customInput.Reset()
 		case m.state == stateConfirm:
 			m.state = stateVersionSelect
@@ -359,34 +362,23 @@ func (m *Model) handleCommitsKey(key string) {
 	}
 	switch key {
 	case keyUp, "k":
-		if m.selectedCommit == 0 {
-			return
-		}
-		m.selectedCommit--
-		if m.selectedCommit < pane.offset {
-			pane.scrollTo(m.selectedCommit, n)
-		}
+		m.selectedCommit = max(m.selectedCommit-1, 0)
 	case keyDown, "j":
-		if m.selectedCommit == n-1 {
-			return
-		}
-		m.selectedCommit++
-		if m.selectedCommit >= pane.offset+pane.height {
-			pane.scrollTo(m.selectedCommit-pane.height+1, n)
-		}
+		m.selectedCommit = min(m.selectedCommit+1, n-1)
 	case "g":
 		if secondG {
-			m.selectedCommit, pane.offset = 0, 0
+			m.selectedCommit = 0
 		}
 	case "G":
 		m.selectedCommit = n - 1
-		pane.scrollTo(n, n)
 	case keyEnter:
 		m.showingDetail = true
 	}
+	pane.show(m.selectedCommit, n)
 }
 
 func (m Model) handleInputKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	m.err = nil
 	if msg.String() != keyEnter {
 		var cmd tea.Cmd
 		m.customInput, cmd = m.customInput.Update(msg)
@@ -396,11 +388,12 @@ func (m Model) handleInputKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if input == "" {
 		return m, nil
 	}
-	if _, err := version.Parse(input); err != nil {
+	next, err := version.Parse(input)
+	if err != nil {
 		m.err = fmt.Errorf("invalid version: %s", input)
 		return m, nil
 	}
-	m.confirm(m.config.Prefix + strings.TrimPrefix(input, m.config.Prefix))
+	m.confirm(m.config.Prefix + next.String())
 	return m, nil
 }
 
