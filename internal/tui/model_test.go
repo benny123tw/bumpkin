@@ -351,8 +351,8 @@ func TestRelease(t *testing.T) {
 			hook := func(phase string) []string {
 				return []string{
 					fmt.Sprintf(
-						`has() { test -f "$1/refs/tags/$TAG" && printf :true || printf :false; }
-					(printf %s; has %s/.git; has %s; printf " ") >> %s`,
+						`[ "$(pwd)" = %[2]s ] || exit 9; has() { test -f "$1/refs/tags/$TAG" && printf :true || printf :false; }
+					(printf %[1]s; has %[2]s/.git; has %[3]s; printf " ") >> %[4]s`,
 						phase,
 						repo.Dir,
 						remote.Dir,
@@ -367,6 +367,7 @@ func TestRelease(t *testing.T) {
 					*list = hook(phase)
 				}
 			}
+			c.config.HookDir = repo.Dir
 			u := release(t, repo, c.config)
 			trace, _ := os.ReadFile(log)
 			assert.Equal(t, c.trace, string(trace))

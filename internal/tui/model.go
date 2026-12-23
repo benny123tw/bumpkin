@@ -428,6 +428,7 @@ func (m *Model) startHook() tea.Cmd {
 		Prefix:          m.config.Prefix,
 		Remote:          m.config.Remote,
 		DryRun:          m.config.DryRun,
+		Dir:             m.config.HookDir,
 	})
 	m.hookLines = lines
 	return tea.Batch(m.spinner.Tick, waitForLine(lines), func() tea.Msg {

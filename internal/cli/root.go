@@ -102,6 +102,7 @@ func (o *rootOptions) run(cmd *cobra.Command) error {
 	req.PreTagHooks = cfg.Hooks.PreTag
 	req.PostTagHooks = cfg.Hooks.PostTag
 	req.PostPushHooks = cfg.Hooks.PostPush
+	req.HookDir = cfg.Dir
 
 	var bumps []version.BumpType
 	for bump, set := range o.bumps {
@@ -146,8 +147,8 @@ func (o *rootOptions) run(cmd *cobra.Command) error {
 	return nil
 }
 
-// loadConfig loads the file named by --config, or else the one in the working
-// directory. Only a broken --config file is an error.
+// loadConfig loads the file named by --config, or else the nearest one in the
+// repository. Only a broken --config file is an error.
 func (o *rootOptions) loadConfig(cmd *cobra.Command) (*config.Config, error) {
 	if cmd.Flags().Changed("config") {
 		cfg, err := config.LoadFile(o.configPath)

@@ -3,6 +3,7 @@ package config
 import (
 	"cmp"
 	"encoding/json"
+	"fmt"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -36,7 +37,7 @@ func TestLoadKeepsEveryString(t *testing.T) {
 	}
 	dir := t.TempDir()
 	for range 2000 {
-		cfg := Config{str(), str(), Hooks{list(), list(), list()}}
+		cfg := Config{Prefix: str(), Remote: str(), Hooks: Hooks{list(), list(), list()}}
 		data, err := json.Marshal(map[string]any{
 			"prefix": cfg.Prefix, "remote": cfg.Remote, "hooks": map[string]any{
 				"pre-tag":   cfg.Hooks.PreTag,
@@ -84,6 +85,9 @@ func TestFileChoice(t *testing.T) {
 			}
 			require.NoError(t, err)
 			want := Default()
+			if used != absent {
+				want.Dir = dir
+			}
 			if used == "valid" {
 				want.Prefix = name
 			}
@@ -104,12 +108,49 @@ func TestLoadFile(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(
 		t,
-		&Config{"rel-", "origin", Hooks{[]string{"a"}, []string{"b", "c"}, []string{"d"}}},
+		&Config{
+			Prefix: "rel-", Remote: "origin",
+			Hooks: Hooks{[]string{"a"}, []string{"b", "c"}, []string{"d"}},
+		},
 		cfg,
 	)
 
 	_, err = LoadFile(dir)
 	require.ErrorContains(t, err, "failed to read config file")
+}
+
+// TestNearestFileWins puts config files in every set of the directories from the parent of
+// the repository down to the working directory. It never looks outside of the repository.
+func TestNearestFileWins(t *testing.T) {
+	for _, gitEntry := range []string{"directory", "file"} { // A linked worktree has a file
+		for set := range 1 << 4 {
+			outside := t.TempDir()
+			dirs := []string{outside}
+			for _, name := range []string{"repo", "a", "b"} {
+				dirs = append(dirs, filepath.Join(dirs[len(dirs)-1], name))
+			}
+			require.NoError(t, os.MkdirAll(dirs[3], 0o750))
+			if gitEntry == "file" {
+				write(t, dirs[1], ".git", "gitdir: elsewhere")
+			} else {
+				require.NoError(t, os.Mkdir(filepath.Join(dirs[1], ".git"), 0o750))
+			}
+			want := Default()
+			for i, dir := range dirs {
+				if set>>i&1 == 0 {
+					continue
+				}
+				prefix := fmt.Sprint("prefix", i)
+				write(t, dir, FileNames[i%2], "prefix: "+prefix)
+				if i > 0 {
+					want.Prefix, want.Dir = prefix, dir
+				}
+			}
+			got, err := Load(dirs[3])
+			require.NoError(t, err)
+			assert.Equal(t, want, got, "%04b", set)
+		}
+	}
 }
 
 func TestCounterexample_MissingFileIsNotAnError(t *testing.T) {

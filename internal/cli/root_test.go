@@ -132,6 +132,27 @@ func TestFlagsBeatConfigBeatsDefaults(t *testing.T) {
 	}
 }
 
+// TestSubdirectoriesUseTheSameConfig checks that hooks run in the directory of the config,
+// wherever bumpkin starts.
+func TestSubdirectoriesUseTheSameConfig(t *testing.T) {
+	repo := setup(t)
+	repo.Write("a/b/file", "")
+	repo.Write(
+		".bumpkin.yaml",
+		"prefix: rel-\nhooks: {pre-tag: ['echo \"$BUMPKIN_PREFIX $PWD\"; pwd; exit 1']}",
+	)
+	for _, dir := range []string{".", "a", "b"} {
+		t.Chdir(dir)
+		stdout, _, err := bumpkin(t, "--patch", "--yes")
+		require.ErrorContains(t, err, "pre-tag hook failed")
+		assert.Equal(t, "rel- "+repo.Dir+"\n"+repo.Dir+"\n", stdout)
+	}
+	repo.Write("a/b/.bumpkin.yml", "prefix: b-")
+	stdout, _, err := bumpkin(t, "--patch", "--dry-run")
+	require.NoError(t, err)
+	assert.Contains(t, stdout, "Tag: b-0.0.1\n")
+}
+
 // TestBrokenConfig covers f1b1c8e: only a file that the user asked for is an error.
 func TestBrokenConfig(t *testing.T) {
 	repo := setup(t)
@@ -338,18 +359,6 @@ func TestCounterexample_CurrentIgnoresTheConfig(t *testing.T) {
 	stdout, _, err = bumpkin(t, "--patch", "--dry-run")
 	require.NoError(t, err)
 	assert.Contains(t, stdout, "Version: 0.0.0 → 0.0.1\nTag: rel-0.0.1\n")
-}
-
-func TestCounterexample_SubdirectorySkipsConfigAndHooks(t *testing.T) {
-	repo := setup(t)
-	repo.Write(".bumpkin.yaml", "hooks: {pre-tag: ['exit 1']}")
-	repo.Write("sub/file", "")
-	_, _, err := bumpkin(t, "--patch", "--yes", "--no-push")
-	require.ErrorContains(t, err, "pre-tag hook failed")
-	t.Chdir("sub")
-	_, _, err = bumpkin(t, "--patch", "--yes", "--no-push")
-	require.NoError(t, err, "the check in the hook is bypassed without a warning")
-	assert.Contains(t, repo.Lines("tag"), "v1.2.4")
 }
 
 func TestCounterexample_JSONIsNotAlwaysJSON(t *testing.T) {

@@ -34,7 +34,9 @@ func collect(t *testing.T, command string, hookCtx Context) (stdout, stderr []st
 // TestEnvironment covers 4f8e412: hooks get every value under its documented name, on
 // each way to run them.
 func TestEnvironment(t *testing.T) {
-	c := Context{"1.3.0", "1.2.3", "v1.3.0", "v", "up stream", "abc'\"$x", true}
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	c := Context{"1.3.0", "1.2.3", "v1.3.0", "v", "up stream", "abc'\"$x", true, dir}
 	want := []string{
 		"VERSION=1.3.0", "TAG=v1.3.0", "BUMPKIN_VERSION=1.3.0", "BUMPKIN_PREVIOUS_VERSION=1.2.3",
 		"BUMPKIN_TAG=v1.3.0", "BUMPKIN_PREFIX=v", "BUMPKIN_REMOTE=up stream",

@@ -24,7 +24,8 @@ const (
 	PostPush Phase = "post-push" // Fail-open: a failure is only a warning
 )
 
-// Context is the release information that hooks receive as environment variables.
+// Context is the release information that hooks receive as environment variables, and the
+// directory they run in.
 type Context struct {
 	Version         string
 	PreviousVersion string
@@ -33,6 +34,8 @@ type Context struct {
 	Remote          string
 	CommitHash      string
 	DryRun          bool
+
+	Dir string // Where the hooks run. Empty means the working directory.
 }
 
 func (c Context) env() []string {
@@ -59,7 +62,8 @@ func shell(ctx context.Context, command string, hookCtx Context) *exec.Cmd {
 		name, flag = "cmd", "/C"
 	}
 	cmd := exec.CommandContext(ctx, name, flag, command)
-	cmd.Env = append(os.Environ(), hookCtx.env()...)
+	cmd.Dir = hookCtx.Dir
+	cmd.Env = append(cmd.Environ(), hookCtx.env()...)
 	return cmd
 }
 

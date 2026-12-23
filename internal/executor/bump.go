@@ -25,6 +25,7 @@ type Request struct {
 	PreTagHooks   []string
 	PostTagHooks  []string
 	PostPushHooks []string
+	HookDir       string // Default is the working directory
 }
 
 // Result is the outcome of a version bump.
@@ -86,6 +87,7 @@ func Execute(ctx context.Context, req Request) (*Result, error) {
 		Prefix:          req.Prefix,
 		Remote:          req.Remote,
 		CommitHash:      head,
+		Dir:             req.HookDir,
 	}
 
 	if err := hooks.Run(ctx, req.PreTagHooks, hookCtx); err != nil {
