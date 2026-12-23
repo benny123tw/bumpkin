@@ -185,6 +185,9 @@ func TestUpdateRefuses(t *testing.T) {
 	for dir, reason := range map[string]string{
 		readOnly: "is not writable", cellar: "is managed by a package manager",
 	} {
+		if dir == readOnly && os.Geteuid() == 0 {
+			continue // Root can write everywhere
+		}
 		u, exe := s.updaterFor(t, "1.0.0", "linux-amd64")
 		require.NoError(t, os.MkdirAll(dir, 0o750))
 		moved := filepath.Join(dir, "bumpkin")
