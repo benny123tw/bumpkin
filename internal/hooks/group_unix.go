@@ -5,25 +5,11 @@ package hooks
 import (
 	"os/exec"
 	"syscall"
-	"time"
 )
 
-// cancelAsGroup makes a cancellation stop everything that the command has started, not only
-// its shell. A command in its own group gets no signals from the terminal and cannot read
-// from it. The caller closes ended when the output has ended, before it calls cmd.Wait.
-func cancelAsGroup(cmd *exec.Cmd, ended <-chan struct{}) {
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		kill := func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
-		err := kill()
-		// On macOS, a process that is just being started can miss the signal. Repeat it.
-		for running := true; running; _ = kill() {
-			select {
-			case <-ended:
-				running = false
-			case <-time.After(10 * time.Millisecond):
-			}
-		}
-		return err
-	}
-}
+// setGroup gives the command its own process group. The terminal sends no signals to it, and
+// it cannot read from the terminal.
+func setGroup(cmd *exec.Cmd) { cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true} }
+
+// kill ends the process group of the command.
+func kill(cmd *exec.Cmd) error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }

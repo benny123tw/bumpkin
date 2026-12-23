@@ -107,25 +107,10 @@ func run(ctx context.Context, config executor.Request, options ...tea.ProgramOpt
 	model, err := tea.NewProgram(newModel(config), options...).Run()
 	if m, ok := model.(Model); ok && m.hookLines != nil {
 		m.cancel()
-		m.waitForHookToEnd()
-	}
-	return err
-}
-
-// waitForHookToEnd waits until a cancelled hook has closed its output, but only briefly. A
-// process that left the group of the hook may keep it open.
-func (m Model) waitForHookToEnd() {
-	timeout := time.After(time.Second)
-	for {
-		select {
-		case _, open := <-m.hookLines:
-			if !open {
-				return
-			}
-		case <-timeout:
-			return
+		for range m.hookLines { // Until the hook has ended
 		}
 	}
+	return err
 }
 
 func newModel(config executor.Request) Model {

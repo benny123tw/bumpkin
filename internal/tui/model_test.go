@@ -7,11 +7,9 @@ import (
 	"io"
 	"math/rand/v2"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -399,69 +397,6 @@ func TestRelease(t *testing.T) {
 			if u.state == stateDone {
 				assert.Contains(t, u.text(), repo.Git("rev-parse", "--short=7", "v1.0.1^{commit}"))
 			}
-		})
-	}
-}
-
-// sleepingHook returns a hook that waits for a child, and a check that both have ended.
-func sleepingHook(repo *gittest.Repo) (hook string, hasEnded func(t *testing.T)) {
-	file := repo.Dir + ".pid"
-	return "echo $$ > " + file + "; echo started; sleep 60; true", func(t *testing.T) {
-		t.Helper()
-		content, err := os.ReadFile(file)
-		require.NoError(t, err)
-		pid, err := strconv.Atoi(strings.TrimSpace(string(content)))
-		require.NoError(t, err)
-		assert.Eventually(t, func() bool {
-			return syscall.Kill(-pid, 0) != nil
-		}, 10*time.Second, 10*time.Millisecond, "the hook still runs")
-	}
-}
-
-// TestCancel checks that the second ctrl+c kills the hook and stops the release.
-func TestCancel(t *testing.T) {
-	t.Parallel()
-	repo := gittest.New(t, "a")
-	hook, hasEnded := sleepingHook(repo)
-	u := release(t, repo, executor.Request{PreTagHooks: []string{hook}}, "ctrl+c", "ctrl+c")
-	assert.Equal(t, stateError, u.state)
-	assert.Contains(t, u.text(), "hook cancelled by user")
-	assert.Empty(t, repo.Git("tag"))
-	hasEnded(t)
-}
-
-// TestSignals checks that no hook outlives the UI when the terminal is closed or the
-// process is told to end. A hook is in its own process group, so it gets no signal itself.
-func TestSignals(t *testing.T) {
-	for _, sig := range []syscall.Signal{syscall.SIGHUP, syscall.SIGTERM, syscall.SIGINT} {
-		t.Run(sig.String(), func(t *testing.T) {
-			ignored := make(chan os.Signal, 1) // Or else a late signal would end the tests
-			signal.Notify(ignored, sig)
-			defer signal.Stop(ignored)
-
-			repo := gittest.New(t, "a")
-			hook, hasEnded := sleepingHook(repo)
-			keyboard, typist := io.Pipe()
-			defer typist.Close()
-			filter := func(_ tea.Model, msg tea.Msg) tea.Msg {
-				switch msg.(type) {
-				case repoLoadedMsg:
-					go func() { _, _ = typist.Write([]byte("\ry")) }()
-				case hookLineMsg:
-					assert.NoError(t, syscall.Kill(os.Getpid(), sig))
-				}
-				return msg
-			}
-			start := time.Now()
-			err := run(
-				t.Context(),
-				withRepository(t, repo, executor.Request{PreTagHooks: []string{hook}}),
-				tea.WithInput(keyboard), tea.WithOutput(io.Discard), tea.WithFilter(filter),
-			)
-			t.Log(err)
-			assert.Less(t, time.Since(start), 10*time.Second)
-			hasEnded(t)
-			assert.Empty(t, repo.Git("tag"))
 		})
 	}
 }

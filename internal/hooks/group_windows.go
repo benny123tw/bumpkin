@@ -2,5 +2,7 @@ package hooks
 
 import "os/exec"
 
-// cancelAsGroup does nothing on Windows, where a cancellation stops only the shell.
-func cancelAsGroup(*exec.Cmd, <-chan struct{}) {}
+func setGroup(*exec.Cmd) {}
+
+// kill ends only the shell. What it has started goes on.
+func kill(cmd *exec.Cmd) error { return cmd.Process.Kill() }

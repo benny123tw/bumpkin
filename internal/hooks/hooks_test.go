@@ -169,10 +169,16 @@ func TestCancellation(t *testing.T) {
 	require.ErrorIs(t, Run(cancelled, []string{"exit 0"}, Context{}), context.Canceled)
 
 	// The output stays open until the last process has ended, so done waits for all of them.
-	for _, command := range []string{"exec sleep 30", "sleep 30; true", "(sleep 30; true) & wait"} {
+	// It does not wait for a process that has left the group, like the last one.
+	for _, command := range []string{
+		"echo started; exec sleep 30",
+		"echo started; sleep 30; true",
+		"echo started; (sleep 30; true) & wait",
+		`perl -MPOSIX -e '$| = 1; setsid; print "started\n"; sleep 30' & wait`,
+	} {
 		ctx, cancel := context.WithCancel(t.Context())
 		start := time.Now()
-		lines, done := Stream(ctx, "echo started; "+command, Context{})
+		lines, done := Stream(ctx, command, Context{})
 		assert.Equal(t, "started", (<-lines).Text)
 		cancel()
 		require.EqualError(t, <-done, "hook failed: signal: killed")
