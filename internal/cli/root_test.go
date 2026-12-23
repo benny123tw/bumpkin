@@ -1,0 +1,406 @@
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/spf13/cobra"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/benny123tw/bumpkin/internal/config"
+	"github.com/benny123tw/bumpkin/internal/gittest"
+)
+
+var testInfo = BuildInfo{GoVersion: "go1.25", Version: "1.0.0", Commit: "abc", Date: "today"}
+
+// execute runs a command and returns all that it and its hooks print.
+func execute(t *testing.T, cmd *cobra.Command, args ...string) (stdout, stderr string, err error) {
+	t.Helper()
+	dir := t.TempDir()
+	capture := func(file **os.File, name string) func() string {
+		original := *file
+		replacement, err := os.Create(filepath.Join(dir, name))
+		require.NoError(t, err)
+		*file = replacement
+		return func() string {
+			*file = original
+			require.NoError(t, replacement.Close())
+			content, err := os.ReadFile(replacement.Name())
+			require.NoError(t, err)
+			return string(content)
+		}
+	}
+	readStdout, readStderr := capture(&os.Stdout, "stdout"), capture(&os.Stderr, "stderr")
+	cmd.SetArgs(append([]string{}, args...)) // Cobra reads os.Args instead of nil
+	err = cmd.ExecuteContext(t.Context())
+	return readStdout(), readStderr(), err
+}
+
+// bumpkin runs the CLI in the working directory.
+func bumpkin(t *testing.T, args ...string) (stdout, stderr string, err error) {
+	t.Helper()
+	return execute(t, newRootCommand(testInfo), args...)
+}
+
+// setup changes to a new repository with a stable tag and a commit after it.
+func setup(t *testing.T) *gittest.Repo {
+	t.Helper()
+	repo := gittest.New(t, "feat: a", "fix: b")
+	repo.Git("tag", "v1.2.3", "HEAD~1")
+	t.Chdir(repo.Dir)
+	return repo
+}
+
+// TestEverySetOfBumpFlags runs all combinations of the flags that choose the version.
+func TestEverySetOfBumpFlags(t *testing.T) {
+	repo := gittest.New(t, "a", "feat: b")
+	repo.Git("tag", "v1.2.3-beta.1", "HEAD~1")
+	t.Chdir(repo.Dir)
+	flags := []struct{ flag, want string }{
+		{"--patch", "1.2.4"},
+		{"--minor", "1.3.0"},
+		{"--major", "2.0.0"},
+		{"--alpha", "1.2.3-alpha.0"},
+		{"--beta", "1.2.3-beta.2"},
+		{"--rc", "1.2.3-rc.0"},
+		{"--release", "1.2.3"},
+		{"--set-version=7", "7.0.0"},
+		{"--conventional", "1.3.0"},
+	}
+	for set := 1; set < 1<<len(flags); set++ {
+		args, want := []string{"--dry-run"}, ""
+		for i, f := range flags {
+			if set>>i&1 == 1 {
+				args, want = append(args, f.flag), f.want
+			}
+		}
+		stdout, _, err := bumpkin(t, args...)
+		if len(args) > 2 {
+			require.EqualError(t, err, "only one bump type flag can be specified", args)
+			require.Equal(t, ExitInvalidArgs, exitCode(err))
+			continue
+		}
+		require.NoError(t, err)
+		assert.Contains(t, stdout, "Version: 1.2.3-beta.1 → "+want+"\nTag: v"+want+"\n", args)
+	}
+}
+
+// TestFlagsBeatConfigBeatsDefaults covers 0748ca0. An explicit flag wins even if it has
+// the default value.
+func TestFlagsBeatConfigBeatsDefaults(t *testing.T) {
+	repo := setup(t)
+	values := map[string][]string{"prefix": {"", "v", "rel-"}, "remote": {"", "origin", "upstream"}}
+	for i := range 81 {
+		content := "hooks: {pre-tag: ['echo \"[$BUMPKIN_PREFIX|$BUMPKIN_REMOTE]\"; exit 1']}\n"
+		args, want := []string{
+			"--patch",
+			"--yes",
+		}, map[string]string{
+			"prefix": "v",
+			"remote": "origin",
+		}
+		for j, name := range []string{"prefix", "remote"} {
+			choice := []int{i % 9, i / 9}[j]
+			if configured := values[name][choice%3]; configured != "" {
+				content += fmt.Sprintf("%s: %s\n", name, configured)
+				want[name] = configured
+			}
+			if flag := values[name][choice/3]; flag != "" {
+				args = append(args, "--"+name, flag)
+				want[name] = flag
+			}
+		}
+		repo.Write(".bumpkin.yaml", content)
+		stdout, _, err := bumpkin(t, args...)
+		require.ErrorContains(t, err, "pre-tag hook failed")
+		assert.Equal(
+			t,
+			fmt.Sprintf("[%s|%s]\n", want["prefix"], want["remote"]),
+			stdout,
+			"%s%v",
+			content,
+			args,
+		)
+	}
+}
+
+// TestBrokenConfig covers f1b1c8e: only a file that the user asked for is an error.
+func TestBrokenConfig(t *testing.T) {
+	repo := setup(t)
+	for _, broken := range []string{"prefix: [", "hooks: 1", "\t"} {
+		for _, name := range config.FileNames {
+			repo.Write(name, broken)
+			stdout, stderr, err := bumpkin(t, "--patch", "--dry-run")
+			require.NoError(t, err)
+			assert.Contains(t, stdout, "Tag: v1.2.4\n")
+			assert.Contains(t, stderr, "Warning: failed to load config: ")
+
+			_, _, err = bumpkin(t, "--patch", "--dry-run", "--config", name)
+			require.ErrorContains(t, err, fmt.Sprintf("failed to load config file %q: ", name))
+			require.NoError(t, os.Remove(name))
+		}
+	}
+}
+
+// TestWorkingDirectoryError covers a547931.
+func TestWorkingDirectoryError(t *testing.T) {
+	dir := filepath.Join(gittest.TempDir(t), "gone")
+	require.NoError(t, os.Mkdir(dir, 0o750))
+	t.Chdir(dir)
+	require.NoError(t, os.Remove(dir))
+	if _, err := os.Getwd(); err == nil {
+		t.Skip("this system still names a deleted directory")
+	}
+	_, _, err := bumpkin(t, "--patch")
+	require.ErrorContains(t, err, "failed to get working directory")
+}
+
+// TestInit covers 2a0f2c1: init never overwrites a config, whatever its extension.
+func TestInit(t *testing.T) {
+	t.Chdir(t.TempDir())
+	for _, name := range config.FileNames {
+		require.NoError(t, os.WriteFile(name, []byte("mine"), 0o600))
+		_, _, err := bumpkin(t, "init")
+		require.EqualError(t, err, name+" already exists")
+		content, err := os.ReadFile(name)
+		require.NoError(t, err)
+		assert.Equal(t, "mine", string(content))
+		require.NoError(t, os.Remove(name))
+	}
+	stdout, _, err := bumpkin(t, "init")
+	require.NoError(t, err)
+	assert.Equal(t, "Created .bumpkin.yaml\n", stdout)
+	got, err := config.LoadFile(".bumpkin.yaml")
+	require.NoError(t, err)
+	assert.Equal(t, config.Default(), got, "the template changes nothing")
+	_, _, err = bumpkin(t, "init")
+	require.EqualError(t, err, ".bumpkin.yaml already exists")
+}
+
+// TestOutput compares the text and the JSON of the same release with the repository.
+func TestOutput(t *testing.T) {
+	const warning = "hook 'exit 3' failed: hook failed: exit status 3"
+	for _, c := range []struct {
+		name, config string
+		args         []string
+		created      bool
+		pushed       bool
+		text         string // The end of the text output
+		err          string
+	}{
+		{name: "pushed", created: true, pushed: true, text: "Tag created: yes\nPushed: yes\n"},
+		{
+			name: "not pushed", args: []string{"--no-push"}, created: true,
+			text: "Tag created: yes\nPushed: no (--no-push)\n",
+		},
+		{
+			name: "dry run", args: []string{"--dry-run"},
+			text: "Tag created: no (dry run)\nPushed: no (dry run)\n",
+		},
+		{ // Covers 7c44f78
+			name: "warning", config: "hooks: {post-push: ['exit 3']}", created: true, pushed: true,
+			text: "Pushed: yes\n\nPost-push hook warnings:\n  - " + warning + "\n",
+		},
+		{
+			name: "failure", config: "hooks: {pre-tag: ['exit 3']}",
+			err: "bump failed: pre-tag hook failed: " + warning,
+		},
+	} {
+		for _, asJSON := range []bool{false, true} {
+			t.Run(fmt.Sprint(c.name, asJSON), func(t *testing.T) {
+				repo := setup(t)
+				remote := repo.AddRemote("origin")
+				repo.Write(".bumpkin.yaml", c.config)
+				args := append([]string{"--patch", "--yes"}, c.args...)
+				if asJSON {
+					args = append(args, "--json")
+				}
+				stdout, _, err := bumpkin(t, args...)
+				if c.err != "" {
+					require.EqualError(t, err, c.err)
+					assert.Equal(t, ExitGeneralError, exitCode(err))
+				} else {
+					require.NoError(t, err)
+				}
+				assert.Equal(t, c.created, repo.Git("tag", "-l", "v1.2.4") != "")
+				assert.Equal(t, c.pushed, remote.Git("tag") == "v1.2.4")
+
+				head := repo.Git("rev-parse", "HEAD")
+				if !asJSON {
+					assert.True(t, strings.HasSuffix(stdout, c.text), stdout)
+					assert.Equal(t, c.err == "", strings.Contains(stdout,
+						"Version: 1.2.3 → 1.2.4\nTag: v1.2.4\nCommit: "+head[:7]+"\n"))
+					return
+				}
+				want := map[string]any{
+					"success": c.err == "", "previous_version": "1.2.3", "new_version": "1.2.4",
+					"tag_name": "v1.2.4", "commit_hash": head, "tag_created": c.created,
+					"pushed": c.pushed, "dry_run": c.name == "dry run",
+				}
+				if c.name == "warning" {
+					want["post_push_warnings"] = []any{warning}
+				}
+				if c.err != "" {
+					want["error"] = c.err
+					for _, name := range []string{"previous_version", "new_version", "tag_name", "commit_hash"} {
+						want[name] = ""
+					}
+				}
+				var got map[string]any
+				require.NoError(t, json.Unmarshal([]byte(stdout), &got), stdout)
+				assert.Equal(t, want, got)
+			})
+		}
+	}
+}
+
+func TestConfirmation(t *testing.T) {
+	repo := setup(t)
+	stdout, _, err := bumpkin(t, "--minor")
+	require.EqualError(t, err, "confirmation required: use --yes flag to proceed")
+	assert.Contains(t, stdout, "Will bump version: 1.2.3 → 1.3.0\n")
+	assert.Equal(t, "v1.2.3", repo.Git("tag"))
+}
+
+// TestCancellation covers 7c44f78: a signal cancels the context, which stops the hooks.
+func TestCancellation(t *testing.T) {
+	repo := setup(t)
+	repo.Write(".bumpkin.yaml", "hooks: {pre-tag: ['exec sleep 30']}")
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	cmd := newRootCommand(testInfo)
+	cmd.SetArgs([]string{"--patch", "--yes"})
+	start := time.Now()
+	require.Error(t, cmd.ExecuteContext(ctx))
+	assert.Less(t, time.Since(start), 20*time.Second)
+	assert.Equal(t, "v1.2.3", repo.Git("tag"))
+}
+
+func TestOutsideARepository(t *testing.T) {
+	t.Chdir(t.TempDir())
+	_, _, err := bumpkin(t, "--patch")
+	require.ErrorContains(t, err, "not a git repository")
+	assert.Equal(t, ExitNotGitRepo, exitCode(fmt.Errorf("wrapped: %w", err)))
+	_, _, err = bumpkin(t, "current")
+	require.EqualError(t, err, "not a git repository")
+	assert.Equal(t, ExitGeneralError, exitCode(err))
+}
+
+func TestCurrent(t *testing.T) {
+	repo := setup(t)
+	repo.Git("tag", "v1.10.0")
+	for want, args := range map[string][]string{
+		"v1.10.0\n":               {"current"},
+		"No version tags found\n": {"current", "-p", "rel-"},
+	} {
+		stdout, _, err := bumpkin(t, args...)
+		require.NoError(t, err)
+		assert.Equal(t, want, stdout)
+	}
+}
+
+func TestVersion(t *testing.T) {
+	for _, arg := range []string{"version", "--show-version"} {
+		stdout, _, err := bumpkin(t, arg)
+		require.NoError(t, err)
+		assert.Equal(t, "bumpkin 1.0.0 built with go1.25 from abc on today\n", stdout)
+	}
+}
+
+func TestHelpListsEveryCommandAndFlag(t *testing.T) {
+	stdout, _, err := bumpkin(t, "--help")
+	require.NoError(t, err)
+	for _, name := range []string{
+		"current", "init", "update", "version", "--patch", "--minor", "--major", "--alpha", "--beta",
+		"--rc", "--release", "--set-version", "--conventional", "--prefix", "--remote", "--config",
+		"--dry-run", "--no-push", "--no-hooks", "--yes", "--json", "--show-version",
+	} {
+		assert.Contains(t, stdout, name)
+	}
+}
+
+// The tests below document invariants that do not hold. Each passes while the bug exists.
+
+func TestCounterexample_CurrentIgnoresTheConfig(t *testing.T) {
+	repo := setup(t)
+	repo.Write(".bumpkin.yaml", "prefix: rel-")
+	stdout, _, err := bumpkin(t, "current")
+	require.NoError(t, err)
+	assert.Equal(t, "v1.2.3\n", stdout)
+	stdout, _, err = bumpkin(t, "--patch", "--dry-run")
+	require.NoError(t, err)
+	assert.Contains(t, stdout, "Version: 0.0.0 → 0.0.1\nTag: rel-0.0.1\n")
+}
+
+func TestCounterexample_SubdirectorySkipsConfigAndHooks(t *testing.T) {
+	repo := setup(t)
+	repo.Write(".bumpkin.yaml", "hooks: {pre-tag: ['exit 1']}")
+	repo.Write("sub/file", "")
+	_, _, err := bumpkin(t, "--patch", "--yes", "--no-push")
+	require.ErrorContains(t, err, "pre-tag hook failed")
+	t.Chdir("sub")
+	_, _, err = bumpkin(t, "--patch", "--yes", "--no-push")
+	require.NoError(t, err, "the check in the hook is bypassed without a warning")
+	assert.Contains(t, repo.Lines("tag"), "v1.2.4")
+}
+
+func TestCounterexample_JSONIsNotAlwaysJSON(t *testing.T) {
+	repo := setup(t)
+	stdout, _, err := bumpkin(t, "--patch", "--json")
+	require.Error(t, err)
+	assert.False(t, json.Valid([]byte(stdout)), "the request for confirmation is text")
+
+	repo.Write(".bumpkin.yaml", "hooks: {pre-tag: ['echo testing']}")
+	stdout, _, err = bumpkin(t, "--patch", "--json", "--yes", "--no-push")
+	require.NoError(t, err)
+	assert.True(t, strings.HasPrefix(stdout, "testing\n{"), "the output of hooks comes first")
+}
+
+func TestCounterexample_JSONDeniesTheTagIfThePushFails(t *testing.T) {
+	repo := setup(t) // Without a remote named origin
+	repo.Git("remote", "add", "origin", "/dev/null/none")
+	stdout, _, err := bumpkin(t, "--patch", "--json", "--yes")
+	require.ErrorContains(t, err, "failed to push tag")
+	assert.Contains(t, stdout, `"tag_created": false`)
+	assert.Contains(t, repo.Lines("tag"), "v1.2.4")
+}
+
+// The contract lists 4 (no commits), 5 (cancelled) and 6 (hook failed).
+func TestCounterexample_ExitCodesFourToSixAreNeverUsed(t *testing.T) {
+	repo := setup(t)
+	repo.Write(".bumpkin.yaml", "hooks: {pre-tag: ['exit 1']}")
+	_, _, err := bumpkin(t, "--patch", "--yes")
+	assert.Equal(t, ExitGeneralError, exitCode(err), "instead of 6")
+	_, _, err = bumpkin(t, "--patch")
+	assert.Equal(t, ExitGeneralError, exitCode(err), "instead of 5")
+	repo.Git("tag", "v1.2.4")
+	_, _, err = bumpkin(t, "--patch", "--yes", "--no-push", "--no-hooks")
+	require.NoError(t, err, "instead of 4")
+}
+
+func TestCounterexample_TemplateNamesAnUnknownVariable(t *testing.T) {
+	assert.Contains(t, configTemplate, "${BUMPKIN_NEW_VERSION}")
+	repo := setup(t)
+	repo.Write(
+		".bumpkin.yaml",
+		"hooks: {pre-tag: ['echo \"[${BUMPKIN_NEW_VERSION}] $BUMPKIN_VERSION\"']}",
+	)
+	stdout, _, err := bumpkin(t, "--patch", "--yes", "--no-push")
+	require.NoError(t, err)
+	assert.True(t, strings.HasPrefix(stdout, "[] 1.2.4\n"), stdout)
+}
+
+func TestExitError(t *testing.T) {
+	cause := errors.New("cause")
+	require.EqualError(t, &ExitError{Code: 2, Message: "m", Err: cause}, "m: cause")
+	require.ErrorIs(t, &ExitError{Err: cause}, cause)
+	require.EqualError(t, &ExitError{Code: 2, Message: "m"}, "m")
+}
