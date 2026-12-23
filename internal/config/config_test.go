@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -153,8 +154,7 @@ func TestNearestFileWins(t *testing.T) {
 	}
 }
 
-func TestCounterexample_MissingFileIsNotAnError(t *testing.T) {
-	cfg, err := LoadFile(filepath.Join(t.TempDir(), "typo.yaml"))
-	require.NoError(t, err)
-	assert.Equal(t, Default(), cfg)
+func TestMissingFile(t *testing.T) {
+	_, err := LoadFile(filepath.Join(t.TempDir(), "typo.yaml"))
+	require.ErrorIs(t, err, fs.ErrNotExist)
 }

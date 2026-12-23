@@ -6,10 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"slices"
 	"syscall"
 
 	"github.com/charmbracelet/fang"
+	"github.com/charmbracelet/x/term"
 	"github.com/spf13/cobra"
 
 	"github.com/benny123tw/bumpkin/internal/config"
@@ -50,6 +53,14 @@ Run without flags for interactive mode, or use flags for automation.`,
 			return opts.run(cmd)
 		},
 	}
+
+	cmd.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error {
+		// The flags after the wrong one are not parsed.
+		if cmd.Flags().Lookup("json") != nil && slices.Contains(os.Args, "--json") {
+			opts.json = true
+		}
+		return opts.fail(cmd, ExitInvalidArgs, err.Error(), nil)
+	})
 
 	flags := cmd.Flags()
 	bumpFlag := func(name string, bump version.BumpType, usage string) {
@@ -103,6 +114,9 @@ func (o *rootOptions) run(cmd *cobra.Command) error {
 	req.PostTagHooks = cfg.Hooks.PostTag
 	req.PostPushHooks = cfg.Hooks.PostPush
 	req.HookDir = cfg.Dir
+	if o.json {
+		req.HookStdout = os.Stderr // So that stdout is only the JSON
+	}
 
 	var bumps []version.BumpType
 	for bump, set := range o.bumps {
@@ -111,6 +125,9 @@ func (o *rootOptions) run(cmd *cobra.Command) error {
 		}
 	}
 	if req.CustomVersion != "" {
+		if _, err := version.Parse(req.CustomVersion); err != nil {
+			return o.fail(cmd, ExitInvalidArgs, "invalid custom version", err)
+		}
 		bumps = append(bumps, version.BumpCustom)
 	}
 	bumpFlags := len(bumps)
@@ -118,11 +135,13 @@ func (o *rootOptions) run(cmd *cobra.Command) error {
 		bumpFlags++
 	}
 
-	req.Repository, err = git.Open(".")
+	req.Repository, err = openRepository()
 	if err != nil {
-		return o.fail(cmd, ExitNotGitRepo, "not a git repository", err)
+		return o.fail(cmd, exitCode(err), err.Error(), nil)
 	}
 	switch {
+	case bumpFlags == 0 && o.json:
+		return o.fail(cmd, ExitInvalidArgs, "--json needs a version flag, for example --patch", nil)
 	case bumpFlags == 0:
 		return tui.Run(*req)
 	case bumpFlags > 1:
@@ -138,7 +157,11 @@ func (o *rootOptions) run(cmd *cobra.Command) error {
 	}
 	result, err := executor.Execute(cmd.Context(), *req)
 	if err != nil {
-		return o.failWith(cmd, result, ExitGeneralError, "bump failed", err)
+		code := exitCode(err)
+		if cmd.Context().Err() != nil {
+			code = ExitUserCancelled
+		}
+		return o.failWith(cmd, result, code, "bump failed", err)
 	}
 	if o.json {
 		return o.printJSON(cmd, result, nil)
@@ -147,19 +170,40 @@ func (o *rootOptions) run(cmd *cobra.Command) error {
 	return nil
 }
 
+// openRepository opens the repository of the working directory. Only if there is none, the
+// exit code says so. A broken one is another error.
+func openRepository() (*git.Repository, error) {
+	repo, err := git.Open(".")
+	if errors.Is(err, git.ErrNotRepository) {
+		return nil, &ExitError{Code: ExitNotGitRepo, Message: err.Error()}
+	}
+	return repo, err
+}
+
 // loadConfig loads the file named by --config, or else the nearest one in the
 // repository. Only a broken --config file is an error.
 func (o *rootOptions) loadConfig(cmd *cobra.Command) (*config.Config, error) {
 	if cmd.Flags().Changed("config") {
 		cfg, err := config.LoadFile(o.configPath)
 		if err != nil {
-			return nil, fmt.Errorf("failed to load config file %q: %w", o.configPath, err)
+			return nil, o.fail(cmd, ExitGeneralError,
+				fmt.Sprintf("failed to load config file %q", o.configPath), err)
 		}
 		return cfg, nil
 	}
+	cfg, err := nearestConfig(cmd)
+	if err != nil {
+		return nil, o.fail(cmd, ExitGeneralError, "failed to get working directory", err)
+	}
+	return cfg, nil
+}
+
+// nearestConfig loads the nearest config file in the repository. If that fails, it prints a
+// warning and returns the defaults.
+func nearestConfig(cmd *cobra.Command) (*config.Config, error) {
 	dir, err := os.Getwd()
 	if err != nil {
-		return nil, fmt.Errorf("failed to get working directory: %w", err)
+		return nil, err
 	}
 	cfg, err := config.Load(dir)
 	if err == nil && cfg.Dir != "" && cfg.Dir != dir {
@@ -193,17 +237,19 @@ func recommendBump(repo *git.Repository, prefix string) version.BumpType {
 
 // askForYes shows the planned bump and fails, since only --yes can confirm it.
 func (o *rootOptions) askForYes(cmd *cobra.Command) error {
-	previous, _, err := o.request.Repository.LatestVersion(o.request.Prefix)
+	plan := o.request
+	plan.DryRun = true
+	result, err := executor.Execute(cmd.Context(), plan)
 	if err != nil {
-		return o.fail(cmd, ExitGeneralError, "failed to get latest tag", err)
+		return o.fail(cmd, ExitGeneralError, "bump failed", err)
 	}
-	next, err := executor.NextVersion(previous, o.request.BumpType, o.request.CustomVersion)
-	if err != nil {
-		return o.fail(cmd, ExitGeneralError, "invalid version", err)
+	if !o.json {
+		fmt.Fprintf(cmd.OutOrStdout(), "Will bump version: %s → %s\n"+
+			"Use --yes to skip this confirmation, or run in interactive mode.\n",
+			result.PreviousVersion, result.NewVersion)
 	}
-	fmt.Fprintf(cmd.OutOrStdout(), "Will bump version: %s → %s\n"+
-		"Use --yes to skip this confirmation, or run in interactive mode.\n", previous, next)
-	return errors.New("confirmation required: use --yes flag to proceed")
+	return o.failWith(cmd, result, ExitGeneralError,
+		"confirmation required: use --yes flag to proceed", nil)
 }
 
 // fail returns an error with an exit code, after printing it as JSON if requested.
@@ -283,9 +329,19 @@ func (o *rootOptions) printText(cmd *cobra.Command, result *executor.Result) {
 // Execute runs the CLI. On failure it prints the error and exits with its code.
 func Execute(info BuildInfo) {
 	err := fang.Execute(context.Background(), newRootCommand(info),
-		fang.WithNotifySignal(os.Interrupt, syscall.SIGTERM))
+		fang.WithNotifySignal(os.Interrupt, syscall.SIGTERM), fang.WithErrorHandler(printError))
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(exitCode(err))
+	}
+}
+
+// printError prints an error in color on a terminal, and as one line for logs and scripts.
+func printError(w io.Writer, styles fang.Styles, err error) {
+	switch {
+	case errors.As(err, &tui.ReleaseError{}): // The UI has shown it
+	case term.IsTerminal(os.Stderr.Fd()):
+		fang.DefaultErrorHandler(w, styles, err)
+	default:
+		fmt.Fprintf(w, "Error: %v\n", err)
 	}
 }

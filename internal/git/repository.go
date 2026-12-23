@@ -26,11 +26,14 @@ type Repository struct {
 	storage *filesystem.Storage
 }
 
+// ErrNotRepository is the error of Open if there is no repository, not even a broken one.
+var ErrNotRepository = errors.New("not a git repository (or any of the parent directories)")
+
 // Open opens the git repository that contains path, searching parent directories.
 func Open(path string) (*Repository, error) {
 	r, err := open(path)
 	if errors.Is(err, gogit.ErrRepositoryNotExists) {
-		return nil, errors.New("not a git repository (or any of the parent directories)")
+		return nil, ErrNotRepository
 	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to open repository: %w", err)

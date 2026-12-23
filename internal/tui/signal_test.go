@@ -43,6 +43,7 @@ func TestCancel(t *testing.T) {
 	u := release(t, repo, executor.Request{PreTagHooks: []string{hook}}, "ctrl+c", "ctrl+c")
 	assert.Equal(t, stateError, u.state)
 	assert.Contains(t, u.text(), "hook cancelled by user")
+	require.ErrorIs(t, u.err, ErrCancelled)
 	assert.Empty(t, repo.Git("tag"))
 	hasEnded(t)
 }
@@ -75,7 +76,7 @@ func TestSignals(t *testing.T) {
 				withRepository(t, repo, executor.Request{PreTagHooks: []string{hook}}),
 				tea.WithInput(keyboard), tea.WithOutput(io.Discard), tea.WithFilter(filter),
 			)
-			t.Log(err)
+			require.ErrorIs(t, err, ErrCancelled)
 			assert.Less(t, time.Since(start), 10*time.Second)
 			hasEnded(t)
 			assert.Empty(t, repo.Git("tag"))

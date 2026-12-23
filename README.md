@@ -103,7 +103,7 @@ bumpkin --patch --yes --no-push
 # Skip hook execution
 bumpkin --patch --yes --no-hooks
 
-# JSON output for scripting
+# JSON output for scripting. The output of hooks goes to stderr
 bumpkin --patch --yes --json
 
 # Custom tag prefix (default: v)
@@ -181,7 +181,7 @@ Hooks receive these environment variables:
 | 1 | General error |
 | 2 | Invalid arguments |
 | 3 | Not a git repository |
-| 5 | User cancelled |
+| 5 | User cancelled, also by leaving the interactive UI without a release |
 | 6 | Hook execution failed |
 
 ## Conventional Commits
