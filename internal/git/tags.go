@@ -31,10 +31,15 @@ func (r *Repository) LatestTag(prefix string) (*Tag, error) {
 	err = refs.ForEach(func(ref *plumbing.Reference) error {
 		name := ref.Name().Short()
 		number, ok := strings.CutPrefix(name, prefix)
-		if !ok || (prefix != "" && strings.HasPrefix(number, "v")) {
-			return nil // For example release-v1.2.3, whose prefix is release-v and not release-
+		if !ok {
+			return nil
 		}
-		v, err := version.Parse(number)
+		v, err := version.Parse(
+			name,
+		) // The prefix may be a part of the version, like v1
+		if err != nil && !strings.HasPrefix(number, "v") { // release-v1.2.3 is not for release-
+			v, err = version.Parse(number)
+		}
 		if err == nil && (latest == nil || latest.Version.LessThan(v)) {
 			latest = &Tag{Name: name, Version: v}
 		}

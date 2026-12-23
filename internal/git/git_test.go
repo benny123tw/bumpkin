@@ -95,11 +95,7 @@ func TestLatestTagIsTheHighest(t *testing.T) {
 			var want version.Version
 			found := false
 			for _, name := range repo.Lines("tag", "--list", prefix+"*") {
-				number := strings.TrimPrefix(name, prefix)
-				v, err := version.Parse(number)
-				if prefix != "" && strings.HasPrefix(number, "v") {
-					continue
-				}
+				v, err := version.Parse(name)
 				if err == nil && (!found || want.LessThan(v)) {
 					want, found = v, true
 				}
@@ -136,6 +132,23 @@ func TestAnyPrefixWorks(t *testing.T) {
 				assert.Equal(t, prefix+got.String(), tag.Name)
 			}
 		}
+	}
+}
+
+// TestPrefixSelectsAReleaseLine checks prefixes that include a part of the version.
+func TestPrefixSelectsAReleaseLine(t *testing.T) {
+	repo := gittest.New(t, "a")
+	for _, tag := range []string{"v1.2.3", "v1.9.0", "v2.0.0", "1.4.0", "3.0.0"} {
+		repo.Git("tag", tag)
+	}
+	for prefix, want := range map[string]string{
+		"v": "v2.0.0", "v1": "v1.9.0", "v1.": "v1.9.0", "v1.2": "v1.2.3", "v1.2.3": "v1.2.3",
+		"v2": "v2.0.0", "1": "1.4.0", "": "3.0.0",
+	} {
+		tag, err := mustOpen(t, repo.Dir).LatestTag(prefix)
+		require.NoError(t, err)
+		require.NotNil(t, tag, prefix)
+		assert.Equal(t, want, tag.Name, prefix)
 	}
 }
 
