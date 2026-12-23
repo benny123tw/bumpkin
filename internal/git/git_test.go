@@ -237,6 +237,34 @@ func TestCommitsSinceAnyTag(t *testing.T) {
 	}
 }
 
+// TestCommitsSinceBehindAWrongClock merges a branch that forked long before the tag, with one
+// commit in between that claims to be older than all others.
+func TestCommitsSinceBehindAWrongClock(t *testing.T) {
+	const released = slack + 500
+	commits := make([]gittest.Commit, released)
+	for i := range commits {
+		commits[i] = gittest.Commit{Message: fmt.Sprint(i), Time: i + 1}
+		if i > 0 {
+			commits[i].Parents = []int{i - 1}
+		}
+	}
+	commits[released-100].Time = 0
+	commits[released-1].Tag = "v1.0.0"
+	commits = append(
+		commits,
+		gittest.Commit{Message: "side", Time: released + 1, Parents: []int{5}},
+		gittest.Commit{
+			Message: "merge",
+			Time:    released + 2,
+			Parents: []int{released - 1, released},
+		},
+	)
+	repo := gittest.New(t)
+	repo.Import(commits)
+	assert.Equal(t, repo.Lines("rev-parse", "HEAD", "HEAD^2"),
+		hashes(t, mustOpen(t, repo.Dir), &Tag{Name: "v1.0.0"}))
+}
+
 // TestManyPackfiles checks that a history in more packfiles than a process may open can be
 // read. The limit needs a process of its own.
 func TestManyPackfiles(t *testing.T) {

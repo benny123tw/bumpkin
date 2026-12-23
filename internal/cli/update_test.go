@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -34,9 +35,10 @@ func assetName(platform string) string {
 // server publishes release v2.0.0. Each binary contains its own name.
 type server struct {
 	*httptest.Server
-	tag    string
-	status map[string]int    // By path, if it is not 200
-	files  map[string]string // By path
+	tag      string
+	status   map[string]int    // By path, if it is not 200
+	files    map[string]string // By path
+	requests atomic.Int32
 }
 
 func newServer(t *testing.T) *server {
@@ -49,6 +51,7 @@ func newServer(t *testing.T) *server {
 		s.files["/"+checksumsFile] += fmt.Sprintf("%x  %s\n", sha256.Sum256([]byte(name)), name)
 	}
 	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.requests.Add(1)
 		if status, ok := s.status[r.URL.Path]; ok {
 			w.WriteHeader(status)
 			return
@@ -171,6 +174,8 @@ func TestUpdatePrompt(t *testing.T) {
 	}
 }
 
+// TestUpdateRefuses also reaches the managed binaries through a link outside their
+// directory, as Homebrew installs them.
 func TestUpdateRefuses(t *testing.T) {
 	s := newServer(t)
 	for _, current := range []string{"unknown", "(devel)", ""} {
@@ -179,11 +184,14 @@ func TestUpdateRefuses(t *testing.T) {
 		require.EqualError(t, err, "self-update unavailable for development builds")
 		assert.Contains(t, stdout, "go install github.com/benny123tw/bumpkin/cmd/bumpkin@latest")
 	}
+	assert.Zero(t, s.requests.Load(), "development builds need no release")
 
 	readOnly := filepath.Join(gittest.TempDir(t), "bin")
 	cellar := filepath.Join(gittest.TempDir(t), "Cellar/bumpkin/1.0.0")
+	homebrew := filepath.Join(gittest.TempDir(t), "opt/homebrew/bin")
 	for dir, reason := range map[string]string{
 		readOnly: "is not writable", cellar: "is managed by a package manager",
+		homebrew: "is managed by a package manager",
 	} {
 		if dir == readOnly && os.Geteuid() == 0 {
 			continue // Root can write everywhere
@@ -201,12 +209,17 @@ func TestUpdateRefuses(t *testing.T) {
 				func() { assert.NoError(t, os.Chmod(dir, 0o700)) },
 			)
 		}
-		u.exePath = func() (string, error) { return moved, nil }
-		stdout, _, err := execute(t, u.command(), "--yes")
-		require.NoError(t, err)
-		assert.Contains(t, stdout, "Cannot self-update: ")
-		assert.Contains(t, stdout, reason)
-		assert.Equal(t, "old", content(t, moved))
+		link := filepath.Join(gittest.TempDir(t), "bumpkin")
+		require.NoError(t, os.Symlink(moved, link))
+		for _, path := range []string{moved, link} {
+			u.exePath = func() (string, error) { return path, nil }
+			stdout, _, err := execute(t, u.command(), "--yes")
+			require.NoError(t, err)
+			assert.Contains(t, stdout, "Cannot self-update: ")
+			assert.Contains(t, stdout, moved, "the resolved path")
+			assert.Contains(t, stdout, reason)
+			assert.Equal(t, "old", content(t, moved))
+		}
 	}
 
 	s.status["/latest"] = 404

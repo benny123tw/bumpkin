@@ -34,10 +34,10 @@ func (r *Repository) LatestTag(prefix string) (*Tag, error) {
 		if !ok {
 			return nil
 		}
-		v, err := version.Parse(
-			name,
-		) // The prefix may be a part of the version, like v1
-		if err != nil && !strings.HasPrefix(number, "v") { // release-v1.2.3 is not for release-
+		// The prefix may be a part of the version, like v1. Otherwise the version follows it,
+		// but release-v1.2.3 has the prefix release-v and not release-.
+		v, err := version.Parse(name)
+		if err != nil && !strings.HasPrefix(number, "v") {
 			v, err = version.Parse(number)
 		}
 		if err == nil && (latest == nil || latest.Version.LessThan(v)) {
