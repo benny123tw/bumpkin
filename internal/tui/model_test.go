@@ -1,366 +1,561 @@
 package tui
 
 import (
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"math/rand/v2"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
+	"github.com/muesli/termenv"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
+	"github.com/benny123tw/bumpkin/internal/executor"
 	"github.com/benny123tw/bumpkin/internal/git"
+	"github.com/benny123tw/bumpkin/internal/gittest"
+	"github.com/benny123tw/bumpkin/internal/hooks"
 	"github.com/benny123tw/bumpkin/internal/version"
 )
 
-// testScrollContent is used for viewport scroll tests
-const testScrollContent = "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10"
+var update = flag.Bool("update", false, "rewrite the golden file")
 
-func TestNew_InitializesPaneFields(t *testing.T) {
-	cfg := Config{
-		Repository: &git.Repository{},
-		Prefix:     "v",
-	}
+const remoteName = "origin"
 
-	model := New(cfg)
+// ui is a model that a test drives by hand. Commands are not run.
+type ui struct{ Model }
 
-	// Verify focusedPane defaults to PaneVersion (version selection is primary task)
-	assert.Equal(t, PaneVersion, model.focusedPane, "focusedPane should default to PaneVersion")
-
-	// Verify commitsPane is initialized with zero dimensions
-	assert.Equal(t, 0, model.commitsPane.Width, "commitsPane width should be 0 initially")
-	assert.Equal(t, 0, model.commitsPane.Height, "commitsPane height should be 0 initially")
-
-	// Verify showingDetail defaults to false
-	assert.False(t, model.showingDetail, "showingDetail should default to false")
-
-	// Verify selectedCommitIndex defaults to 0
-	assert.Equal(t, 0, model.selectedCommitIndex, "selectedCommitIndex should default to 0")
+func newUI(config executor.Request, current string, n, height int) *ui {
+	config.Prefix, config.Remote = "v", remoteName
+	v, _ := version.Parse(current)
+	u := &ui{newModel(config)}
+	u.send(tea.WindowSizeMsg{Width: 80, Height: height}, repoLoadedMsg{v, commits(n), true})
+	return u
 }
 
-func TestNew_CommitsPaneIsViewport(t *testing.T) {
-	cfg := Config{
-		Repository: &git.Repository{},
-		Prefix:     "v",
+func (u *ui) send(msgs ...tea.Msg) {
+	for _, msg := range msgs {
+		model, _ := u.Update(msg)
+		u.Model = model.(Model)
 	}
-
-	model := New(cfg)
-
-	// Verify commitsPane is initialized (compile-time check that field exists)
-	assert.NotNil(t, &model.commitsPane, "commitsPane should be initialized")
 }
 
-// T010: Test Tab switches from version pane to commits pane
-func TestTabSwitchesFromVersionToCommits(t *testing.T) {
-	cfg := Config{
-		Repository: &git.Repository{},
-		Prefix:     "v",
+func (u *ui) press(keys ...string) *ui {
+	for _, key := range keys {
+		u.send(press(key))
 	}
-
-	model := New(cfg)
-	model.state = StateVersionSelect
-	model.focusedPane = PaneVersion
-
-	// Simulate Tab key press
-	msg := tea.KeyMsg{Type: tea.KeyTab}
-	updatedModel, _ := model.Update(msg)
-	m := updatedModel.(Model)
-
-	assert.Equal(t, PaneCommits, m.focusedPane, "Tab should switch focus to commits pane")
+	return u
 }
 
-// T011: Test Tab switches from commits pane to version pane
-func TestTabSwitchesFromCommitsToVersion(t *testing.T) {
-	cfg := Config{
-		Repository: &git.Repository{},
-		Prefix:     "v",
+func (u *ui) text() string { return ansi.Strip(u.View()) }
+
+// TestScreens compares every screen with testdata/screens.golden.
+func TestScreens(t *testing.T) {
+	config := executor.Request{PreTagHooks: []string{"true", "x"}}
+	ready := func() *ui { return newUI(config, "1.2.3", 3, 30) }
+	confirm := func() *ui { return ready().press("enter") }
+	running := confirm().press("y")
+	running.send(hookLineMsg{Text: "ok"}, hookLineMsg{Text: "oops", Stderr: true})
+	cancelling := confirm().press("y", "ctrl+c")
+	dry := func() *ui { return newUI(executor.Request{DryRun: true}, "1.2.3-rc.1", 0, 30) }
+	custom := ready().press("down", "down", "down", "down", "enter", "x", "enter")
+	tagging := ready()
+	tagging.config.PreTagHooks = nil
+	tagging.press("enter", "y")
+	done := *tagging
+	done.send(tagCreatedMsg{strings.Repeat("abcd", 10)})
+	pushing := *(&ui{done.Model}).press("ctrl+c")
+	pushed := done
+	pushed.send(tagPushedMsg{})
+	pushed.warnings = []string{"hook 'x' failed: no"}
+	failed := *tagging
+	failed.send(errorMsg{errors.New("failed to push tag: no")})
+	detail := ready()
+	detail.commits[0] = &git.Commit{
+		Hash: strings.Repeat(
+			"abcd",
+			10,
+		),
+		Subject:   "feat!: x",
+		Message:   "feat!: x\n\nbody",
+		Author:    "Ann",
+		Timestamp: time.Date(2024, 1, 2, 3, 4, 5, 0, time.UTC),
 	}
 
-	model := New(cfg)
-	model.state = StateVersionSelect
-	model.focusedPane = PaneCommits
-
-	// Simulate Tab key press
-	msg := tea.KeyMsg{Type: tea.KeyTab}
-	updatedModel, _ := model.Update(msg)
-	m := updatedModel.(Model)
-
-	assert.Equal(t, PaneVersion, m.focusedPane, "Tab should switch focus to version pane")
+	var sb strings.Builder
+	for _, screen := range []struct {
+		name string
+		ui   *ui
+	}{
+		{"loading", &ui{newModel(config)}},
+		{"versions", ready()},
+		{"commits", ready().press("tab", "j")},
+		{"prerelease, dry run, no commits", dry()},
+		{"detail", detail.press("tab", "enter")},
+		{"custom", custom},
+		{"confirm", confirm()},
+		{"confirm dry run", dry().press("enter", "down")},
+		{"hooks", running},
+		{"cancelling", cancelling},
+		{"tagging", tagging},
+		{"pushing", &done},
+		{"cancelling push", &pushing},
+		{"done", &pushed},
+		{"failed", &failed},
+	} {
+		fmt.Fprintf(&sb, "=== %s\n", screen.name)
+		for line := range strings.Lines(screen.ui.text()) {
+			sb.WriteString(strings.TrimRight(line, " \n") + "\n")
+		}
+	}
+	golden := filepath.Join("testdata", "screens.golden")
+	if *update {
+		require.NoError(t, os.WriteFile(golden, []byte(sb.String()), 0o600))
+	}
+	want, err := os.ReadFile(golden)
+	require.NoError(t, err)
+	assert.Equal(t, string(want), sb.String())
 }
 
-// T012: Test Shift+Tab switches from commits pane to version pane
-func TestShiftTabSwitchesFromCommitsToVersion(t *testing.T) {
-	cfg := Config{
-		Repository: &git.Repository{},
-		Prefix:     "v",
-	}
-
-	model := New(cfg)
-	model.state = StateVersionSelect
-	model.focusedPane = PaneCommits
-
-	// Simulate Shift+Tab key press
-	msg := tea.KeyMsg{Type: tea.KeyShiftTab}
-	updatedModel, _ := model.Update(msg)
-	m := updatedModel.(Model)
-
-	assert.Equal(t, PaneVersion, m.focusedPane, "Shift+Tab should switch focus to version pane")
+func column(line, icon string) int {
+	before, _, _ := strings.Cut(line, icon)
+	return ansi.StringWidth(before)
 }
 
-// T020: Test down arrow scrolls viewport when commits pane focused
-func TestDownArrowScrollsViewportWhenCommitsFocused(t *testing.T) {
-	cfg := Config{
-		Repository: &git.Repository{},
-		Prefix:     "v",
+// TestVersionOptions covers ea05085 (aligned arrows) and d297c3e (no italics), and checks
+// that each option on offer increases the version.
+func TestVersionOptions(t *testing.T) {
+	lipgloss.SetColorProfile(termenv.ANSI256)
+	defer lipgloss.SetColorProfile(termenv.Ascii)
+	for from, labels := range map[string]string{
+		"1.2.3":         "patch minor major alpha custom",
+		"1.2.3-alpha.1": "patch minor major alpha beta release custom",
+		"1.2.3-beta.1":  "patch minor major beta rc release custom",
+		"1.2.3-rc.1":    "patch minor major rc release custom",
+		"1.2.3-dev":     "patch minor major release custom",
+	} {
+		current, err := version.Parse(from)
+		require.NoError(t, err)
+		for _, recommended := range []version.BumpType{version.BumpPatch, version.BumpMinor, version.BumpMajor} {
+			var got []string
+			for _, option := range versionOptions(current, "v", recommended) {
+				got = append(got, option.label)
+				assert.Equal(t, option.bump == recommended, option.recommended)
+				for _, selected := range []bool{true, false} {
+					view := option.view(selected)
+					assert.Equal(t, 27, column(ansi.Strip(view), iconArrow), view)
+					assert.NotRegexp(t, `\x1b\[(\d+;)*3[;m]`, view, "italic")
+				}
+				if option.bump != version.BumpCustom {
+					next, err := version.Parse(option.newVersion)
+					require.NoError(t, err)
+					assert.True(t, current.LessThan(next), "%s -> %s", from, option.newVersion)
+				}
+			}
+			assert.Equal(t, labels, strings.Join(got, " "))
+		}
+	}
+}
+
+// TestTyping covers 4863854: every printable character reaches the version input.
+func TestTyping(t *testing.T) {
+	for r := ' ' + 1; r < 127; r++ {
+		if r == 'q' {
+			continue // See TestCounterexample_TypingQQuits
+		}
+		u := newUI(
+			executor.Request{},
+			"1.2.3",
+			1,
+			30,
+		).press("up", "up", "down", "down", "down", "down", "down", "enter")
+		require.Equal(t, stateCustomInput, u.state)
+		assert.Equal(t, string(r), u.press(string(r)).customInput.Value())
+	}
+}
+
+// TestCommitSelection covers af6726c with random keys and terminal sizes, against a
+// reference that always scrolls as little as possible.
+func TestCommitSelection(t *testing.T) {
+	r := rand.New(rand.NewPCG(1, 2)) //nolint:gosec // Reproducible test data
+	for range 60 {
+		n := 1 + r.IntN(30)
+		u := newUI(executor.Request{}, "1.2.3", n, 7+r.IntN(80)).press("tab")
+		selected, offset, g := 0, 0, false
+		for range 60 {
+			key := []string{"j", "j", "k", "down", "up", "G", "g", "x"}[r.IntN(8)]
+			second := g && key == "g"
+			g = key == "g" && !second
+			switch key {
+			case "j", "down":
+				selected = min(selected+1, n-1)
+			case "k", "up":
+				selected = max(selected-1, 0)
+			case "G":
+				selected = n - 1
+			}
+			if second {
+				selected = 0
+			}
+			height := u.commitsPane.height
+			offset = min(max(offset, selected-height+1), selected)
+
+			u.press(key)
+			require.Equal(t, selected, u.selectedCommit)
+			require.Equal(t, offset, u.commitsPane.offset)
+			require.Contains(t, u.text(), fmt.Sprintf("Commits [%d/%d]", selected+1, n))
+			require.Contains(t, u.text(), fmt.Sprintf("▸ 0000000  fix : %d ", selected))
+		}
+	}
+}
+
+// TestHookPaneSize covers fe02812.
+func TestHookPaneSize(t *testing.T) {
+	for height := range 100 {
+		for width := range 120 {
+			m := Model{width: width, height: height}
+			w, h := m.hookPaneSize()
+			assert.Equal(t, max(width-4, 40), w)
+			assert.True(t, h >= 10 && h <= 20, h)
+		}
+	}
+}
+
+// TestHookPaneShowsTheLatestLines compares the pane with the tail of the output.
+func TestHookPaneShowsTheLatestLines(t *testing.T) {
+	r := rand.New(rand.NewPCG(1, 2)) //nolint:gosec // Reproducible test data
+	p := newHookPane(40, 12)
+	require.Contains(t, p.view(), "Waiting for output...")
+	for total := 1; total <= maxHookLines+500; total++ {
+		p.add(hooks.OutputLine{Text: fmt.Sprintf("line %d.", total)})
+		if total > 50 && r.IntN(200) > 0 {
+			continue
+		}
+		lines := strings.Split(ansi.Strip(p.view()), "\n")
+		require.Len(t, lines, 13) // The borders, the header and 10 lines
+		for i := range min(10, total) {
+			require.Contains(t, lines[2+i], fmt.Sprintf("[stdout] line %d.", max(total-9, 1)+i))
+		}
+	}
+	require.Len(t, p.lines, maxHookLines)
+
+	// Scrolling moves the window and stops at both ends.
+	bottom := p.offset
+	for key, want := range map[string]int{"up": bottom - 1, "k": bottom - 1, "ctrl+u": bottom - 5, "down": bottom, "j": bottom, "ctrl+d": bottom} {
+		p.offset = bottom
+		p.scroll(key)
+		assert.Equal(t, want, p.offset, key)
+	}
+	for key, want := range map[string]int{"up": 0, "ctrl+u": 0, "j": 1, "ctrl+d": 5, "g": 0} {
+		p.offset = 0
+		p.scroll(key)
+		assert.Equal(t, want, p.offset, key)
+	}
+	p.clear()
+	require.Contains(t, p.view(), "Waiting for output...")
+}
+
+// TestCostDoesNotDependOnTheLength keeps the UI fast. Rendering every line, as it once
+// did, made one line of hook output cost 30 ms.
+func TestCostDoesNotDependOnTheLength(t *testing.T) {
+	cost := func(n int) (line, key float64) {
+		p := newHookPane(80, 20)
+		for range n {
+			p.add(hooks.OutputLine{Text: "text"})
+		}
+		u := newUI(executor.Request{}, "1.2.3", n, 40).press("tab")
+		return testing.AllocsPerRun(50, func() {
+				p.add(hooks.OutputLine{Text: "text"})
+				_ = p.view()
+			}), testing.AllocsPerRun(50, func() {
+				_ = u.press("j").View()
+			})
+	}
+	line1, key1 := cost(200)
+	line2, key2 := cost(maxHookLines)
+	assert.InDelta(t, line1, line2, 5)
+	assert.InDelta(t, key1, key2, 5)
+}
+
+// release runs the real program on a repository and confirms the recommended version.
+// It presses keys when a line of hook output arrives and when the push starts.
+func release(t *testing.T, repo *gittest.Repo, config executor.Request, keys ...string) *ui {
+	t.Helper()
+	r, err := git.Open(repo.Dir)
+	require.NoError(t, err)
+	config.Repository, config.Prefix, config.Remote = r, "v", remoteName
+
+	var program *tea.Program
+	send := func(keys ...string) {
+		go func() {
+			for _, key := range keys {
+				program.Send(press(key))
+			}
+		}()
+	}
+	pushing := false
+	program = tea.NewProgram(newModel(config), tea.WithInput(nil), tea.WithOutput(io.Discard),
+		tea.WithContext(t.Context()), tea.WithFilter(func(model tea.Model, msg tea.Msg) tea.Msg {
+			if state := model.(Model).state; state == stateDone || state == stateError {
+				return tea.QuitMsg{}
+			} else if state == statePushing && !pushing {
+				pushing = true
+				send(keys...)
+			}
+			switch msg.(type) {
+			case repoLoadedMsg:
+				send("enter", "y")
+			case hookLineMsg:
+				send(keys...)
+			}
+			return msg
+		}))
+	model, err := program.Run()
+	require.NoError(t, err)
+	return &ui{model.(Model)}
+}
+
+// TestRelease covers 717abc0 and 7c44f78 with real hooks and repositories. The state
+// explorer covers the order in general. This shows that each step does what it says.
+func TestRelease(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		config executor.Request
+		trace  string
+		screen string
+	}{
+		{"all", executor.Request{}, "pre:false:false post:true:false push:true:true ", "Pushed to:   origin"},
+		{"no push", executor.Request{NoPush: true}, "pre:false:false post:true:false ", "Push:        skipped"},
+		{"no hooks", executor.Request{NoHooks: true}, "", "Pushed to:   origin"},
+		{"pre fails", executor.Request{PreTagHooks: []string{"exit 3"}}, "", "hook failed: exit status 3"},
+		{
+			"post fails",
+			executor.Request{PostTagHooks: []string{"exit 3"}},
+			"pre:false:false ",
+			"hook failed: exit status 3",
+		},
+		{
+			"push fails",
+			executor.Request{PostPushHooks: []string{"exit 3"}},
+			"pre:false:false post:true:false ", "✗ hook 'exit 3' failed: hook failed: exit status 3",
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			repo := gittest.New(t, "feat: a", "fix: b")
+			remote, log := repo.AddRemote(remoteName), repo.Dir+".log"
+			repo.Git("tag", "v1.0.0", "HEAD~1")
+			hook := func(phase string) []string {
+				return []string{
+					fmt.Sprintf(
+						`[ "$(pwd)" = %[2]s ] || exit 9; has() { test -f "$1/refs/tags/$TAG" && printf :true || printf :false; }
+					(printf %[1]s; has %[2]s/.git; has %[3]s; printf " ") >> %[4]s`,
+						phase,
+						repo.Dir,
+						remote.Dir,
+						log,
+					),
+				}
+			}
+			for phase, list := range map[string]*[]string{
+				"pre": &c.config.PreTagHooks, "post": &c.config.PostTagHooks, "push": &c.config.PostPushHooks,
+			} {
+				if *list == nil {
+					*list = hook(phase)
+				}
+			}
+			c.config.HookDir = repo.Dir
+			u := release(t, repo, c.config)
+			trace, _ := os.ReadFile(log)
+			assert.Equal(t, c.trace, string(trace))
+			assert.Contains(t, u.text(), c.screen)
+			assert.Equal(t, u.pushed, remote.Git("tag") == "v1.0.1")
+			if u.state == stateDone {
+				assert.Contains(t, u.text(), repo.Git("rev-parse", "--short=7", "v1.0.1^{commit}"))
+			}
+		})
+	}
+}
+
+// TestCancel checks that the second ctrl+c kills the hook and stops the release.
+func TestCancel(t *testing.T) {
+	t.Parallel()
+	repo := gittest.New(t, "a")
+	pidFile := repo.Dir + ".pid"
+	hook := "echo $$ > " + pidFile + "; echo started; exec sleep 60"
+	u := release(t, repo, executor.Request{PreTagHooks: []string{hook}}, "ctrl+c", "ctrl+c")
+	assert.Equal(t, stateError, u.state)
+	assert.Contains(t, u.text(), "hook cancelled by user")
+	assert.Empty(t, repo.Git("tag"))
+
+	content, err := os.ReadFile(pidFile)
+	require.NoError(t, err)
+	pid, err := strconv.Atoi(strings.TrimSpace(string(content)))
+	require.NoError(t, err)
+	process, err := os.FindProcess(pid)
+	require.NoError(t, err)
+	assert.Eventually(t, func() bool {
+		return process.Signal(syscall.Signal(0)) != nil
+	}, 10*time.Second, 10*time.Millisecond, "the hook still runs")
+}
+
+// TestCancelPush checks that a push that hangs can be left, and that the result is true.
+func TestCancelPush(t *testing.T) {
+	t.Parallel()
+	repo := gittest.New(t, "a")
+	remote := repo.AddRemote(remoteName)
+	repo.Write(".git/hooks/pre-push", "#!/bin/sh\nexec sleep 20\n")
+	start := time.Now()
+	u := release(t, repo, executor.Request{}, "ctrl+c", "ctrl+c")
+	assert.Less(t, time.Since(start), 10*time.Second)
+	assert.Equal(t, stateError, u.state)
+	assert.Contains(t, u.text(), "push cancelled by user, but the tag v0.0.1 exists locally")
+	assert.Equal(t, "v0.0.1", repo.Git("tag"))
+	assert.Empty(t, remote.Git("tag"))
+}
+
+// TestCancelledHookHasNoSayAnyMore lets a hook report its result after the cancellation,
+// which happens if it ends at the same moment. No phase goes on, and the message stays.
+func TestCancelledHookHasNoSayAnyMore(t *testing.T) {
+	hook := []string{" "}
+	for i, next := range []tea.Msg{nil, tagCreatedMsg{}, tagPushedMsg{}} {
+		for _, result := range []error{nil, errors.New("hook failed: signal: killed")} {
+			u := newUI(
+				executor.Request{PreTagHooks: hook, PostTagHooks: hook, PostPushHooks: hook},
+				"1.2.3",
+				1,
+				30,
+			)
+			u.press("enter", "y")
+			for _, msg := range []tea.Msg{tagCreatedMsg{}, tagPushedMsg{}}[:i] {
+				u.send(hookDoneMsg{}, msg)
+			}
+			require.Equal(t, stateExecutingHooks, u.state, next)
+			u.press("ctrl+c", "ctrl+c")
+			model, cmd := u.Update(hookDoneMsg{result})
+			assert.Nil(t, cmd, "nothing else runs")
+			assert.Contains(t, ansi.Strip(model.View()), "hook cancelled by user")
+		}
+	}
+}
+
+// TestDryRunChangesNothing runs a release with hooks in every phase.
+func TestDryRunChangesNothing(t *testing.T) {
+	repo := gittest.New(t, "a")
+	remote, file := repo.AddRemote(remoteName), repo.Dir+".log"
+	hook := []string{"touch " + file}
+	u := release(t, repo, executor.Request{
+		DryRun: true, PreTagHooks: hook, PostTagHooks: hook, PostPushHooks: hook,
+	})
+	assert.Equal(t, stateDone, u.state)
+	assert.NoFileExists(t, file)
+	assert.Empty(t, repo.Git("tag"))
+	assert.Empty(t, remote.Git("tag"))
+}
+
+// TestFastTyping sends the same characters one by one and merged at random, as they arrive
+// from a slow terminal. The result is the same.
+func TestFastTyping(t *testing.T) {
+	r := rand.New(rand.NewPCG(1, 2)) //nolint:gosec // Reproducible test data
+	for range 500 {
+		slow := newUI(executor.Request{}, "1.2.3", 9, 30)
+		fast := newUI(executor.Request{}, "1.2.3", 9, 30)
+		for range 6 {
+			var burst []rune
+			for range 1 + r.IntN(5) {
+				burst = append(burst, []rune("jjkkgGhlny")[r.IntN(10)])
+			}
+			for _, key := range burst {
+				slow.press(string(key))
+			}
+			fast.send(tea.KeyMsg{Type: tea.KeyRunes, Runes: burst})
+			if slow.state == stateVersionSelect && r.IntN(3) == 0 {
+				slow.press("enter")
+				fast.press("enter")
+			}
+			require.Equal(t, slow.text(), fast.text(), string(burst))
+		}
 	}
 
-	model := New(cfg)
-	model.state = StateVersionSelect
-	model.focusedPane = PaneCommits
-	// Set up viewport with content that can scroll
-	model.commitsPane.Width = 80
-	model.commitsPane.Height = 3
-	model.commitsPane.SetContent(testScrollContent)
+	// Quitting ends the burst, so the y does not start a release.
+	quit := newUI(executor.Request{}, "1.2.3", 1, 30)
+	quit.press("enter")
+	quit.send(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("qy")})
+	assert.Equal(t, stateConfirm, quit.state)
 
-	initialOffset := model.commitsPane.YOffset
+	// Pasted text is no key press, and the version input takes all characters at once.
+	u := newUI(executor.Request{}, "1.2.3", 1, 30)
+	u.send(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("jj"), Paste: true})
+	assert.Zero(t, u.selectedOption)
+	u.press("down", "down", "down", "down", "enter")
+	u.send(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("2.0.0")})
+	assert.Equal(t, "2.0.0", u.customInput.Value())
+}
 
-	// Simulate down arrow key press
-	msg := tea.KeyMsg{Type: tea.KeyDown}
-	updatedModel, _ := model.Update(msg)
-	m := updatedModel.(Model)
+// TestPanes covers keys that the state explorer does not press or compare.
+func TestPanes(t *testing.T) {
+	u := newUI(executor.Request{}, "1.2.3", 40, 30).press("shift+tab")
+	assert.True(t, u.commitsFocused)
+	for _, key := range []string{"esc", "enter"} {
+		u.press("enter")
+		assert.True(t, u.showingDetail)
+		u.press(key)
+		assert.False(t, u.showingDetail, key)
+	}
+	u.press("G", "shift+tab")
+	assert.False(t, u.commitsFocused)
+	before := u.text()
+	u.press("enter", "n")
+	assert.Equal(t, before, u.text(), "the list keeps its position")
+}
 
-	// Viewport should have scrolled (YOffset increased or content moved)
-	assert.GreaterOrEqual(
-		t, m.commitsPane.YOffset, initialOffset,
-		"Down arrow should scroll viewport when commits pane focused",
+// TestFinishedHooksAreReleased covers 1342797: the context of a hook does not outlive it.
+func TestFinishedHooksAreReleased(t *testing.T) {
+	u := newUI(
+		executor.Request{PreTagHooks: []string{" ", " "}},
+		"1.2.3",
+		1,
+		30,
+	).press("enter", "y")
+	for range 2 {
+		released := false
+		cancel := u.cancel
+		u.cancel = func() { released = true; cancel() }
+		u.send(hookDoneMsg{})
+		assert.True(t, released)
+	}
+}
+
+// TestPhasesDoNotShareOutput covers a683806.
+func TestPhasesDoNotShareOutput(t *testing.T) {
+	hook := []string{" ", " "}
+	u := newUI(
+		executor.Request{PreTagHooks: hook, PostTagHooks: hook, PostPushHooks: hook},
+		"1.2.3",
+		1,
+		30,
 	)
+	u.press("enter", "y")
+	for i, next := range []tea.Msg{tagCreatedMsg{}, tagPushedMsg{}, nil} {
+		output := fmt.Sprint("output of phase ", i)
+		u.send(hookLineMsg{Text: output}, hookDoneMsg{})
+		assert.Contains(t, u.text(), output, "the hooks of one phase share the pane")
+		u.send(hookDoneMsg{}, next)
+		assert.NotContains(t, u.text(), output)
+	}
 }
 
-// T021: Test up arrow scrolls viewport when commits pane focused
-func TestUpArrowScrollsViewportWhenCommitsFocused(t *testing.T) {
-	cfg := Config{
-		Repository: &git.Repository{},
-		Prefix:     "v",
-	}
-
-	model := New(cfg)
-	model.state = StateVersionSelect
-	model.focusedPane = PaneCommits
-	// Set up viewport with content and scroll position
-	model.commitsPane.Width = 80
-	model.commitsPane.Height = 3
-	model.commitsPane.SetContent(testScrollContent)
-	model.commitsPane.SetYOffset(5) // Start scrolled down
-
-	initialOffset := model.commitsPane.YOffset
-
-	// Simulate up arrow key press
-	msg := tea.KeyMsg{Type: tea.KeyUp}
-	updatedModel, _ := model.Update(msg)
-	m := updatedModel.(Model)
-
-	// Viewport should have scrolled up (YOffset decreased)
-	assert.LessOrEqual(
-		t, m.commitsPane.YOffset, initialOffset,
-		"Up arrow should scroll viewport up when commits pane focused",
-	)
-}
-
-// T022: Test down arrow moves version selector when version pane focused
-func TestDownArrowMovesVersionSelectorWhenVersionFocused(t *testing.T) {
-	cfg := Config{
-		Repository: &git.Repository{},
-		Prefix:     "v",
-	}
-
-	model := New(cfg)
-	model.state = StateVersionSelect
-	model.focusedPane = PaneVersion
-	model.versionOptions = []VersionOption{
-		{Label: "patch", NewVersion: "v1.0.1"},
-		{Label: "minor", NewVersion: "v1.1.0"},
-		{Label: "major", NewVersion: "v2.0.0"},
-	}
-	model.selectedOption = 0
-
-	// Simulate down arrow key press
-	msg := tea.KeyMsg{Type: tea.KeyDown}
-	updatedModel, _ := model.Update(msg)
-	m := updatedModel.(Model)
-
-	assert.Equal(
-		t, 1, m.selectedOption,
-		"Down arrow should move version selector when version pane focused",
-	)
-}
-
-// T028: Test Enter on commits pane shows detail overlay
-func TestEnterOnCommitsPaneShowsDetail(t *testing.T) {
-	cfg := Config{
-		Repository: &git.Repository{},
-		Prefix:     "v",
-	}
-
-	model := New(cfg)
-	model.state = StateVersionSelect
-	model.focusedPane = PaneCommits
-	model.commits = []*git.Commit{
-		{Hash: "abc1234", Subject: "feat: add feature"},
-		{Hash: "def5678", Subject: "fix: fix bug"},
-	}
-	model.showingDetail = false
-
-	// Simulate Enter key press
-	msg := tea.KeyMsg{Type: tea.KeyEnter}
-	updatedModel, _ := model.Update(msg)
-	m := updatedModel.(Model)
-
-	assert.True(t, m.showingDetail, "Enter should show detail overlay when commits pane focused")
-}
-
-// T029: Test Escape dismisses overlay
-func TestEscapeDismissesOverlay(t *testing.T) {
-	cfg := Config{
-		Repository: &git.Repository{},
-		Prefix:     "v",
-	}
-
-	model := New(cfg)
-	model.state = StateVersionSelect
-	model.focusedPane = PaneCommits
-	model.showingDetail = true
-	model.selectedCommitIndex = 0
-	model.commits = []*git.Commit{
-		{Hash: "abc1234", Subject: "feat: add feature"},
-	}
-
-	// Simulate Escape key press
-	msg := tea.KeyMsg{Type: tea.KeyEscape}
-	updatedModel, _ := model.Update(msg)
-	m := updatedModel.(Model)
-
-	assert.False(t, m.showingDetail, "Escape should dismiss detail overlay")
-}
-
-// T030: Test Enter dismisses overlay when showing
-func TestEnterDismissesOverlayWhenShowing(t *testing.T) {
-	cfg := Config{
-		Repository: &git.Repository{},
-		Prefix:     "v",
-	}
-
-	model := New(cfg)
-	model.state = StateVersionSelect
-	model.focusedPane = PaneCommits
-	model.showingDetail = true
-	model.selectedCommitIndex = 0
-	model.commits = []*git.Commit{
-		{Hash: "abc1234", Subject: "feat: add feature"},
-	}
-
-	// Simulate Enter key press
-	msg := tea.KeyMsg{Type: tea.KeyEnter}
-	updatedModel, _ := model.Update(msg)
-	m := updatedModel.(Model)
-
-	assert.False(t, m.showingDetail, "Enter should dismiss detail overlay when already showing")
-}
-
-// T038: Test Enter on version pane proceeds to confirmation
-func TestEnterOnVersionPaneProceedsToConfirmation(t *testing.T) {
-	cfg := Config{
-		Repository: &git.Repository{},
-		Prefix:     "v",
-	}
-
-	model := New(cfg)
-	model.state = StateVersionSelect
-	model.focusedPane = PaneVersion
-	model.versionOptions = []VersionOption{
-		{Label: "patch", NewVersion: "v1.0.1", BumpType: 0}, // patch
-		{Label: "minor", NewVersion: "v1.1.0", BumpType: 1}, // minor
-		{Label: "major", NewVersion: "v2.0.0", BumpType: 2}, // major
-	}
-	model.selectedOption = 0
-
-	// Simulate Enter key press on version pane
-	msg := tea.KeyMsg{Type: tea.KeyEnter}
-	updatedModel, _ := model.Update(msg)
-	m := updatedModel.(Model)
-
-	assert.Equal(
-		t, StateConfirm, m.state,
-		"Enter on version pane should proceed to confirmation state",
-	)
-	assert.Equal(t, "v1.0.1", m.newVersion, "newVersion should be set to selected option")
-}
-
-// T039: Test scroll position preserved when returning from confirmation
-func TestScrollPositionPreservedWhenReturningFromConfirmation(t *testing.T) {
-	cfg := Config{
-		Repository: &git.Repository{},
-		Prefix:     "v",
-	}
-
-	model := New(cfg)
-	model.state = StateVersionSelect
-	model.focusedPane = PaneCommits
-	// Set up viewport with content and scroll position
-	model.commitsPane.Width = 80
-	model.commitsPane.Height = 5
-	model.commitsPane.SetContent(testScrollContent)
-	model.commitsPane.SetYOffset(3) // Scroll to position 3
-
-	// Switch to version pane and go to confirmation
-	model.focusedPane = PaneVersion
-	model.versionOptions = []VersionOption{
-		{Label: "patch", NewVersion: "v1.0.1", BumpType: 0},
-	}
-	model.selectedOption = 0
-
-	// Simulate Enter to go to confirmation
-	msg := tea.KeyMsg{Type: tea.KeyEnter}
-	updatedModel, _ := model.Update(msg)
-	m := updatedModel.(Model)
-
-	assert.Equal(t, StateConfirm, m.state, "Should be in confirmation state")
-
-	// Now press Escape to go back to version select
-	msg = tea.KeyMsg{Type: tea.KeyEscape}
-	updatedModel, _ = m.Update(msg)
-	m = updatedModel.(Model)
-
-	assert.Equal(t, StateVersionSelect, m.state, "Should be back in version select state")
-	assert.Equal(t, 3, m.commitsPane.YOffset, "Scroll position should be preserved")
-}
-
-// T040: Test commits pane remains visible when version pane focused
-func TestCommitsPaneVisibleWhenVersionPaneFocused(t *testing.T) {
-	cfg := Config{
-		Repository: &git.Repository{},
-		Prefix:     "v",
-	}
-
-	model := New(cfg)
-	model.state = StateVersionSelect
-	model.focusedPane = PaneVersion
-	model.width = 80
-	model.height = 24
-	model.commits = []*git.Commit{
-		{Hash: "abc1234", Subject: "feat: add feature"},
-		{Hash: "def5678", Subject: "fix: fix bug"},
-	}
-	model.commitsPane.Width = 78
-	model.commitsPane.Height = 5
-	model.commitsPane.SetContent("abc1234 feat: add feature\ndef5678 fix: fix bug")
-	model.versionOptions = []VersionOption{
-		{Label: "patch", NewVersion: "v1.0.1", BumpType: 0},
-	}
-	// Initialize currentVersion to avoid nil pointer
-	zeroVer := version.Zero()
-	model.currentVersion = &zeroVer
-
-	// Render the view
-	view := model.View()
-
-	// Verify both panes are visible in the output
-	assert.Contains(t, view, "Commits", "Commits pane header should be visible")
-	assert.Contains(t, view, "Version", "Version pane header should be visible")
+func TestRepositoryErrors(t *testing.T) {
+	u := release(t, gittest.New(t), executor.Request{})
+	assert.Contains(t, u.text(), "failed to get HEAD")
 }

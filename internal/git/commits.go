@@ -1,132 +1,154 @@
 package git
 
 import (
+	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
-	"github.com/go-git/go-git/v5"
+	gogit "github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/object"
 )
 
-// Commit represents a git commit
+// Commit is a git commit.
 type Commit struct {
-	Hash        string
-	ShortHash   string
-	Message     string
-	Subject     string
-	Author      string
-	AuthorEmail string
-	Timestamp   time.Time
+	Hash      string
+	Message   string // Full message, trimmed
+	Subject   string // First line of Message
+	Author    string
+	Timestamp time.Time
 }
 
-// GetCommitsSinceTag returns all commits between the given tag and HEAD
-// Commits are returned in reverse chronological order (newest first)
-func (r *Repository) GetCommitsSinceTag(tagName string) ([]*Commit, error) {
-	// Find the tag reference
-	tagRef, err := r.repo.Tag(tagName)
-	if err != nil {
-		return nil, fmt.Errorf("tag %q not found: %w", tagName, err)
-	}
+// slack is how many released commits to read beyond the oldest commit that is not, since
+// clocks differ and a commit can be older than its parent. Git itself reads 5.
+const slack = 1000
 
-	// Resolve tag to commit hash
-	tagCommitHash := r.resolveTagToCommit(tagRef)
+// CommitsSince returns the commits that HEAD contains and tag does not, newest first, or
+// the whole history when tag is nil. It is what "git log tag..HEAD" shows.
+func (r *Repository) CommitsSince(tag *Tag) ([]*Commit, error) {
+	defer r.storage.Close()
 
-	// Get HEAD
 	head, err := r.repo.Head()
 	if err != nil {
 		return nil, fmt.Errorf("failed to get HEAD: %w", err)
 	}
-
-	// If HEAD is the same as tag, no commits since tag
-	if head.Hash() == tagCommitHash {
-		return []*Commit{}, nil
+	w := walk{repo: r.repo, seen: map[plumbing.Hash]bool{}, released: map[plumbing.Hash]bool{}}
+	if w.shallow, err = r.storage.Shallow(); err != nil {
+		return nil, fmt.Errorf("failed to read shallow commits: %w", err)
 	}
-
-	// Get all commits from HEAD
-	commitIter, err := r.repo.Log(&git.LogOptions{
-		From:  head.Hash(),
-		Order: git.LogOrderCommitterTime,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("failed to get commit log: %w", err)
-	}
-
-	var commits []*Commit
-	err = commitIter.ForEach(func(c *object.Commit) error {
-		// Stop when we reach the tagged commit
-		if c.Hash == tagCommitHash {
-			return errStopIteration
+	if tag != nil {
+		ref, err := r.repo.Tag(tag.Name)
+		if err != nil {
+			return nil, fmt.Errorf("tag %q not found: %w", tag.Name, err)
 		}
-
-		commits = append(commits, commitFromObject(c))
-		return nil
-	})
-
-	// errStopIteration is expected when we find the tag
-	if err != nil && err != errStopIteration {
+		// A tag may also point to a file or a directory, which contains no commits.
+		err = w.add(r.peel(ref.Hash()), true)
+		if err != nil && !errors.Is(err, plumbing.ErrObjectNotFound) {
+			return nil, fmt.Errorf("failed to read tag %q: %w", tag.Name, err)
+		}
+	}
+	if err := w.add(head.Hash(), false); err != nil {
+		return nil, fmt.Errorf("failed to read HEAD: %w", err)
+	}
+	history, err := w.run()
+	if err != nil {
 		return nil, fmt.Errorf("failed to iterate commits: %w", err)
 	}
 
+	commits := make([]*Commit, len(history))
+	for i, c := range history {
+		message := strings.TrimSpace(c.Message)
+		subject, _, _ := strings.Cut(message, "\n")
+		commits[i] = &Commit{
+			Hash:      c.Hash.String(),
+			Message:   message,
+			Subject:   subject,
+			Author:    c.Author.Name,
+			Timestamp: c.Author.When,
+		}
+	}
 	return commits, nil
 }
 
-// GetAllCommits returns all commits from HEAD
-func (r *Repository) GetAllCommits() ([]*Commit, error) {
+// peel returns what a tag points to, through any annotated tags in between.
+func (r *Repository) peel(hash plumbing.Hash) plumbing.Hash {
+	for {
+		tag, err := r.repo.TagObject(hash)
+		if err != nil {
+			return hash
+		}
+		hash = tag.Target
+	}
+}
+
+// walk goes back through the history from HEAD and from the tag at once, newest first, and
+// marks what it reaches from the tag as released.
+type walk struct {
+	repo     *gogit.Repository
+	shallow  []plumbing.Hash  // Commits whose parents a shallow clone lacks
+	queue    []*object.Commit // Oldest first
+	seen     map[plumbing.Hash]bool
+	released map[plumbing.Hash]bool
+}
+
+// add queues a commit, unless that would tell nothing new about it.
+func (w *walk) add(hash plumbing.Hash, released bool) error {
+	if w.released[hash] || (w.seen[hash] && !released) {
+		return nil
+	}
+	commit, err := w.repo.CommitObject(hash)
+	if err != nil {
+		return err
+	}
+	w.seen[hash], w.released[hash] = true, released
+	i, _ := slices.BinarySearchFunc(w.queue, commit, func(a, b *object.Commit) int {
+		return a.Committer.When.Compare(b.Committer.When)
+	})
+	w.queue = slices.Insert(w.queue, i, commit)
+	return nil
+}
+
+// run returns the commits that are not released.
+func (w *walk) run() ([]*object.Commit, error) {
+	unreleased := func(c *object.Commit) bool { return !w.released[c.Hash] }
+	var found []*object.Commit
+	var oldest time.Time // In found
+	var extra int
+	for len(w.queue) > 0 {
+		last := len(w.queue) - 1
+		commit := w.queue[last]
+		w.queue = w.queue[:last]
+
+		if unreleased(commit) {
+			found = append(found, commit)
+			if len(found) == 1 || commit.Committer.When.Before(oldest) {
+				oldest = commit.Committer.When
+			}
+		} else if !slices.ContainsFunc(w.queue, unreleased) &&
+			(len(found) == 0 || commit.Committer.When.Before(oldest)) {
+			if extra++; len(found) == 0 || extra > slack {
+				break // What is left contains nothing in found
+			}
+		}
+		if slices.Contains(w.shallow, commit.Hash) {
+			continue
+		}
+		for _, parent := range commit.ParentHashes {
+			if err := w.add(parent, w.released[commit.Hash]); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return slices.DeleteFunc(found, func(c *object.Commit) bool { return !unreleased(c) }), nil
+}
+
+// GetHEAD returns the commit hash of HEAD.
+func (r *Repository) GetHEAD() (string, error) {
 	head, err := r.repo.Head()
 	if err != nil {
-		return nil, fmt.Errorf("failed to get HEAD: %w", err)
+		return "", fmt.Errorf("failed to get HEAD: %w", err)
 	}
-
-	commitIter, err := r.repo.Log(&git.LogOptions{
-		From:  head.Hash(),
-		Order: git.LogOrderCommitterTime,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("failed to get commit log: %w", err)
-	}
-
-	var commits []*Commit
-	err = commitIter.ForEach(func(c *object.Commit) error {
-		commits = append(commits, commitFromObject(c))
-		return nil
-	})
-	if err != nil {
-		return nil, fmt.Errorf("failed to iterate commits: %w", err)
-	}
-
-	return commits, nil
+	return head.Hash().String(), nil
 }
-
-// resolveTagToCommit resolves a tag reference to its underlying commit hash
-func (r *Repository) resolveTagToCommit(tagRef *plumbing.Reference) plumbing.Hash {
-	// Try to get annotated tag object
-	tagObj, err := r.repo.TagObject(tagRef.Hash())
-	if err == nil {
-		// Annotated tag - return the target commit
-		return tagObj.Target
-	}
-
-	// Lightweight tag - ref points directly to commit
-	return tagRef.Hash()
-}
-
-// commitFromObject converts a go-git Commit object to our Commit struct
-func commitFromObject(c *object.Commit) *Commit {
-	message := strings.TrimSpace(c.Message)
-	subject, _, _ := strings.Cut(message, "\n")
-
-	return &Commit{
-		Hash:        c.Hash.String(),
-		ShortHash:   c.Hash.String()[:7],
-		Message:     message,
-		Subject:     subject,
-		Author:      c.Author.Name,
-		AuthorEmail: c.Author.Email,
-		Timestamp:   c.Author.When,
-	}
-}
-
-// errStopIteration is used to stop commit iteration
-var errStopIteration = fmt.Errorf("stop iteration")

@@ -1,136 +1,78 @@
 package git
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
-	"github.com/go-git/go-git/v5"
+	gogit "github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/object"
 
 	"github.com/benny123tw/bumpkin/internal/version"
 )
 
-// Tag represents a git tag
+// Tag is a tag whose name is a prefix and a semantic version.
 type Tag struct {
-	Name        string
-	CommitHash  string
-	Tagger      string
-	TaggerEmail string
-	Message     string
-	Timestamp   time.Time
-	IsAnnotated bool
-	Version     *version.Version
+	Name    string
+	Version version.Version
 }
 
-// ListTags returns all tags in the repository
-func (r *Repository) ListTags() ([]*Tag, error) {
-	var tags []*Tag
-
-	tagRefs, err := r.repo.Tags()
+// LatestTag returns the tag with the highest version among those starting with
+// prefix, or nil if there is none. It reads tag names only, never tag objects.
+func (r *Repository) LatestTag(prefix string) (*Tag, error) {
+	refs, err := r.repo.Tags()
 	if err != nil {
 		return nil, fmt.Errorf("failed to list tags: %w", err)
 	}
 
-	err = tagRefs.ForEach(func(ref *plumbing.Reference) error {
-		tag := &Tag{
-			Name: ref.Name().Short(),
+	var latest *Tag
+	err = refs.ForEach(func(ref *plumbing.Reference) error {
+		name := ref.Name().Short()
+		number, ok := strings.CutPrefix(name, prefix)
+		if !ok {
+			return nil
 		}
-
-		// Try to get annotated tag object
-		tagObj, err := r.repo.TagObject(ref.Hash())
-		if err == nil {
-			// Annotated tag
-			tag.IsAnnotated = true
-			tag.Tagger = tagObj.Tagger.Name
-			tag.TaggerEmail = tagObj.Tagger.Email
-			tag.Message = strings.TrimSpace(tagObj.Message)
-			tag.Timestamp = tagObj.Tagger.When
-			tag.CommitHash = tagObj.Target.String()
-		} else {
-			// Lightweight tag - ref points directly to commit
-			tag.IsAnnotated = false
-			tag.CommitHash = ref.Hash().String()
-
-			// Get commit timestamp
-			commit, err := r.repo.CommitObject(ref.Hash())
-			if err == nil {
-				tag.Timestamp = commit.Committer.When
-			}
+		// The prefix may be a part of the version, like v1. Otherwise the version follows it,
+		// but release-v1.2.3 has the prefix release-v and not release-.
+		v, err := version.Parse(name)
+		if err != nil && !strings.HasPrefix(number, "v") {
+			v, err = version.Parse(number)
 		}
-
-		// Try to parse as semver
-		if v, err := version.Parse(tag.Name); err == nil {
-			tag.Version = &v
+		if err == nil && (latest == nil || latest.Version.LessThan(v)) {
+			latest = &Tag{Name: name, Version: v}
 		}
-
-		tags = append(tags, tag)
 		return nil
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to iterate tags: %w", err)
 	}
-
-	return tags, nil
-}
-
-// LatestTag returns the most recent semver tag with the given prefix
-// Returns nil if no matching tags found
-func (r *Repository) LatestTag(prefix string) (*Tag, error) {
-	tags, err := r.ListTags()
-	if err != nil {
-		return nil, err
-	}
-
-	var latest *Tag
-	for _, tag := range tags {
-		// Skip tags that don't match prefix
-		if !strings.HasPrefix(tag.Name, prefix) {
-			continue
-		}
-
-		// Skip non-semver tags
-		if tag.Version == nil {
-			continue
-		}
-
-		if latest == nil || latest.Version.LessThan(*tag.Version) {
-			latest = tag
-		}
-	}
-
 	return latest, nil
 }
 
-// CreateTag creates an annotated tag at HEAD
+// LatestVersion returns the version of the latest tag and the tag itself, or 0.0.0
+// and nil if there is no such tag.
+func (r *Repository) LatestVersion(prefix string) (version.Version, *Tag, error) {
+	tag, err := r.LatestTag(prefix)
+	if err != nil || tag == nil {
+		return version.Version{}, nil, err
+	}
+	return tag.Version, tag, nil
+}
+
+// CreateTag creates an annotated tag at HEAD, with HEAD's author as the tagger.
 func (r *Repository) CreateTag(name, message string) error {
-	// Check if tag already exists
-	tags, err := r.ListTags()
-	if err != nil {
-		return err
-	}
-
-	for _, tag := range tags {
-		if tag.Name == name {
-			return fmt.Errorf("tag %q already exists", name)
-		}
-	}
-
-	// Get HEAD reference
 	head, err := r.repo.Head()
 	if err != nil {
 		return fmt.Errorf("failed to get HEAD: %w", err)
 	}
-
-	// Get the commit object
 	commit, err := r.repo.CommitObject(head.Hash())
 	if err != nil {
 		return fmt.Errorf("failed to get commit: %w", err)
 	}
 
-	// Create annotated tag
-	_, err = r.repo.CreateTag(name, commit.Hash, &git.CreateTagOptions{
+	_, err = r.repo.CreateTag(name, commit.Hash, &gogit.CreateTagOptions{
 		Tagger: &object.Signature{
 			Name:  commit.Author.Name,
 			Email: commit.Author.Email,
@@ -138,9 +80,11 @@ func (r *Repository) CreateTag(name, message string) error {
 		},
 		Message: message,
 	})
+	if errors.Is(err, gogit.ErrTagExists) {
+		return fmt.Errorf("tag %q already exists", name)
+	}
 	if err != nil {
 		return fmt.Errorf("failed to create tag: %w", err)
 	}
-
 	return nil
 }

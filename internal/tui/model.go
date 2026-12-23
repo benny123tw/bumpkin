@@ -1,14 +1,15 @@
+// Package tui is the interactive release UI.
 package tui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/charmbracelet/bubbles/spinner"
 	"github.com/charmbracelet/bubbles/textinput"
-	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/benny123tw/bumpkin/internal/conventional"
@@ -18,1060 +19,487 @@ import (
 	"github.com/benny123tw/bumpkin/internal/version"
 )
 
-// Key constants
 const (
-	keyEnter = "enter"
-	keySpace = " "
 	keyUp    = "up"
 	keyDown  = "down"
-	keyK     = "k"
-	keyJ     = "j"
+	keyEnter = "enter"
 )
 
-// Config contains configuration for the TUI
-type Config struct {
-	Repository    *git.Repository
-	Prefix        string
-	Remote        string
-	DryRun        bool
-	NoPush        bool
-	NoHooks       bool
-	PreTagHooks   []string
-	PostTagHooks  []string
-	PostPushHooks []string
-}
+type state int
 
-// Model is the main TUI model
+const (
+	stateLoading state = iota
+	stateVersionSelect
+	stateCustomInput
+	stateConfirm
+	stateExecuting
+	stateExecutingHooks
+	statePushing
+	stateDone
+	stateError
+)
+
+type (
+	repoLoadedMsg struct {
+		current   version.Version
+		commits   []*git.Commit
+		hasRemote bool
+	}
+	errorMsg      struct{ err error }
+	hookLineMsg   hooks.OutputLine
+	hookDoneMsg   struct{ err error }
+	tagCreatedMsg struct{ commitHash string }
+	tagPushedMsg  struct{}
+)
+
+// Model is the main TUI model.
 type Model struct {
-	config Config
-	state  State
+	config executor.Request // The version fields are unused: the user picks the version
+	state  state
 	err    error
-
-	// Repository state
-	currentVersion  *version.Version
-	commits         []*git.Commit
-	hasRemote       bool
-	recommendedBump version.BumpType
-
-	// Selection state
-	versionOptions  []VersionOption
-	selectedOption  int
-	selectedConfirm int
-
-	// Custom version input
-	customInput textinput.Model
-
-	// Selected bump
-	selectedBumpType version.BumpType
-	newVersion       string
-
-	// Execution result
-	result *executor.Result
-
-	// UI components
-	spinner spinner.Model
-
-	// Dual-pane layout
-	commitsPane         viewport.Model // Scrollable viewport for commits
-	focusedPane         PaneType       // Which pane has focus (PaneVersion or PaneCommits)
-	showingDetail       bool           // Whether commit detail overlay is shown
-	selectedCommitIndex int            // Index of commit selected for detail view
-	waitingForG         bool           // Whether we're waiting for second 'g' in 'gg' sequence
-
-	// Hook output streaming
-	hookPane       *HookPane             // Scrollable output pane for hooks
-	hookLineChan   chan hooks.OutputLine // Channel for receiving output lines
-	hookDoneChan   chan hooks.HookResult // Channel for hook completion
-	currentHooks   []hooks.Hook          // Current hooks being executed
-	currentHookIdx int                   // Index of current hook in sequence
-	hookPhase      hooks.HookType        // Current hook phase (pre-tag, post-tag, etc.)
-
-	// Hook cancellation
-	hookCancelFunc    context.CancelFunc // Function to cancel current hook
-	cancelPending     bool               // Whether first ctrl+c was pressed
-	cancelPendingTime time.Time          // When first ctrl+c was pressed
-
-	// Window size
 	width  int
 	height int
+
+	spinner     spinner.Model
+	customInput textinput.Model
+
+	current   version.Version
+	commits   []*git.Commit // Newest first
+	hasRemote bool
+
+	// Version selection
+	options         []versionOption
+	selectedOption  int
+	selectedConfirm int // 0 is yes, 1 is no
+	commitsPane     window
+	commitsFocused  bool // The commits pane has the focus, not the version pane
+	selectedCommit  int
+	showingDetail   bool // The selected commit is shown in full
+	waitingForG     bool // The first g of gg was pressed
+
+	// Execution
+	tagName       string // Includes the prefix
+	commitHash    string
+	pushed        bool
+	warnings      []string // Failed post-push hooks
+	hookPane      *hookPane
+	phase         hooks.Phase // The last phase that had hooks
+	commands      []string    // Hooks of phase
+	commandIndex  int
+	hookLines     <-chan hooks.OutputLine
+	cancel        context.CancelFunc // Of the running hook or push
+	cancelPressed time.Time          // First ctrl+c of the running hook or push
 }
 
-// New creates a new TUI model
-func New(cfg Config) Model {
-	// Initialize spinner
-	s := spinner.New()
-	s.Spinner = spinner.Dot
-	s.Style = SpinnerStyle
+// Run starts the TUI. It ignores the version fields of config.
+func Run(config executor.Request) error {
+	_, err := tea.NewProgram(newModel(config)).Run()
+	return err
+}
 
-	// Initialize text input for custom version
-	ti := textinput.New()
-	ti.Placeholder = "e.g., 2.0.0"
-	ti.CharLimit = 50
-	ti.Width = 30
-
+func newModel(config executor.Request) Model {
+	input := textinput.New()
+	input.Placeholder = "e.g., 2.0.0"
+	input.CharLimit = 50
+	input.Width = 30
+	if config.DryRun {
+		config.NoHooks = true
+	}
 	return Model{
-		config:          cfg,
-		state:           StateLoading,
-		spinner:         s,
-		customInput:     ti,
-		selectedOption:  0,
-		selectedConfirm: 0,
-		// Dual-pane layout initialization
-		commitsPane:         viewport.New(0, 0), // Sized on WindowSizeMsg
-		focusedPane:         PaneVersion,        // Default focus on version selection
-		showingDetail:       false,
-		selectedCommitIndex: 0,
+		config: config,
+		spinner: spinner.New(
+			spinner.WithSpinner(spinner.Dot),
+			spinner.WithStyle(foreground(primaryColor)),
+		),
+		customInput: input,
 	}
 }
 
-// Init initializes the model
-func (m Model) Init() tea.Cmd {
-	return tea.Batch(
-		m.spinner.Tick,
-		m.loadRepository,
-	)
-}
+// Init loads the repository.
+func (m Model) Init() tea.Cmd { return tea.Batch(m.spinner.Tick, m.loadRepository) }
 
-// loadRepository loads repository information
 func (m Model) loadRepository() tea.Msg {
-	// Get latest tag
-	latestTag, err := m.config.Repository.LatestTag(m.config.Prefix)
+	repo := m.config.Repository
+	current, tag, err := repo.LatestVersion(m.config.Prefix)
 	if err != nil {
-		return ErrorMsg{Err: err}
+		return errorMsg{err}
 	}
-
-	var currentVersion *version.Version
-	var commits []*git.Commit
-
-	if latestTag != nil && latestTag.Version != nil {
-		currentVersion = latestTag.Version
-		commits, err = m.config.Repository.GetCommitsSinceTag(latestTag.Name)
-		if err != nil {
-			return ErrorMsg{Err: err}
-		}
-	} else {
-		// No tags yet
-		zero := version.Zero()
-		currentVersion = &zero
-		commits, err = m.config.Repository.GetAllCommits()
-		if err != nil {
-			return ErrorMsg{Err: err}
-		}
+	commits, err := repo.CommitsSince(tag)
+	if err != nil {
+		return errorMsg{err}
 	}
-
-	// Check for remote
-	hasRemote, _ := m.config.Repository.HasRemote(m.config.Remote)
-
-	return RepoLoadedMsg{
-		CurrentVersion: currentVersion,
-		Commits:        commits,
-		HasRemote:      hasRemote,
-		RemoteName:     m.config.Remote,
-	}
+	hasRemote, _ := repo.HasRemote(m.config.Remote)
+	return repoLoadedMsg{current, commits, hasRemote}
 }
 
-// Update handles messages
+// Update handles a message.
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	var cmd tea.Cmd
 	switch msg := msg.(type) {
 	case tea.KeyMsg:
-		return m.handleKeyPress(msg)
-
+		return m.handleKeys(msg)
 	case tea.WindowSizeMsg:
-		m.width = msg.Width
-		m.height = msg.Height
-
-		// Calculate pane heights for dual-pane layout
-		// Layout: ~30% commits pane (top), ~70% version pane (bottom)
-		headerHeight := 4 // title + dry run indicator + spacing
-		footerHeight := 2 // help text
-		availableHeight := m.height - headerHeight - footerHeight
-
-		if availableHeight > 0 {
-			// For small terminals (height < 16), we still show dual pane but minimal
-			commitsPaneHeight := max(availableHeight*30/100, 3) // Minimum height for usability
-
-			// Account for border (2 chars: top + bottom)
-			m.commitsPane.Width = m.width - 2
-			m.commitsPane.Height = commitsPaneHeight - 2
-		}
-
-		// Resize hook pane if it exists
-		if m.hookPane != nil {
-			width, height := m.calculateHookPaneDimensions()
-			m.hookPane.SetSize(width, height)
-		}
-
-		return m, nil
-
+		m.resize(msg.Width, msg.Height)
 	case spinner.TickMsg:
-		var cmd tea.Cmd
 		m.spinner, cmd = m.spinner.Update(msg)
-		return m, cmd
-
-	case RepoLoadedMsg:
-		m.currentVersion = msg.CurrentVersion
-		m.commits = msg.Commits
-		m.hasRemote = msg.HasRemote
-
-		// Analyze commits for recommended bump
-		var commitMessages []string
-		for _, c := range m.commits {
-			commitMessages = append(commitMessages, c.Message)
+	case repoLoadedMsg:
+		m.showRepository(msg)
+	case errorMsg:
+		m.err, m.state = msg.err, stateError
+	case hookLineMsg:
+		m.hookPane.add(hooks.OutputLine(msg))
+		cmd = waitForLine(m.hookLines)
+	case hookDoneMsg:
+		// A hook that was cancelled still reports its result.
+		if m.state == stateExecutingHooks {
+			cmd = m.finishHook(msg.err)
 		}
-		analysis := conventional.AnalyzeCommits(commitMessages)
-		m.recommendedBump = analysis.RecommendedBump
-
-		// Create version options with recommendation
-		m.versionOptions = CreateVersionOptionsWithRecommendation(
-			*m.currentVersion,
-			m.config.Prefix,
-			m.recommendedBump,
-		)
-
-		// Pre-select the recommended option
-		for i, opt := range m.versionOptions {
-			if opt.BumpType == m.recommendedBump {
-				m.selectedOption = i
-				break
-			}
+	case tagCreatedMsg:
+		m.commitHash = msg.commitHash
+		cmd = m.startPhase(hooks.PostTag)
+	case tagPushedMsg:
+		m.pushed = true
+		cmd = m.startPhase(hooks.PostPush)
+	default:
+		if m.state == stateCustomInput {
+			m.customInput, cmd = m.customInput.Update(msg)
 		}
+	}
+	return m, cmd
+}
 
-		// Populate commits pane with rendered commit list
-		m.commitsPane.SetContent(RenderCommitListForViewport(m.commits, m.selectedCommitIndex))
+func (m *Model) resize(width, height int) {
+	m.width, m.height = width, height
+	if available := m.availableHeight(); available > 0 {
+		m.commitsPane.width = width - 2
+		m.commitsPane.height = max(available*30/100, 3) - 2
+	}
+	if m.hookPane != nil {
+		m.hookPane.resize(m.hookPaneSize())
+	}
+}
 
-		// Go directly to version selection (skip commit preview screen)
-		m.state = StateVersionSelect
+// availableHeight is the terminal height without the title and the help text.
+func (m Model) availableHeight() int { return m.height - 6 }
+
+func (m Model) hookPaneSize() (width, height int) {
+	return max(m.width-4, 40), min(max(m.availableHeight()*60/100, 10), 20)
+}
+
+func (m *Model) showRepository(msg repoLoadedMsg) {
+	m.current, m.commits, m.hasRemote = msg.current, msg.commits, msg.hasRemote
+
+	messages := make([]string, len(m.commits))
+	for i, commit := range m.commits {
+		messages[i] = commit.Message
+	}
+	m.options = versionOptions(m.current, m.config.Prefix, conventional.RecommendBump(messages))
+	for i, option := range m.options {
+		if option.recommended {
+			m.selectedOption = i
+		}
+	}
+	m.state = stateVersionSelect
+}
+
+// handleKeys splits characters that were typed so fast that they arrive as one message. A
+// key that quits or starts the release is the last one.
+func (m Model) handleKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if msg.Paste || len(msg.Runes) < 2 || m.state == stateCustomInput {
+		return m.handleKey(msg)
+	}
+	var model tea.Model = m
+	var cmd tea.Cmd
+	for _, r := range msg.Runes {
+		key := tea.KeyMsg{Type: msg.Type, Runes: []rune{r}, Alt: msg.Alt}
+		if model, cmd = model.(Model).handleKey(key); cmd != nil {
+			break
+		}
+	}
+	return model, cmd
+}
+
+func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	key := msg.String()
+	switch key {
+	case "ctrl+c":
+		return m.handleCtrlC()
+	case "q":
+		if m.state == stateExecuting || m.state == stateExecutingHooks || m.state == statePushing {
+			return m, nil
+		}
+		return m, tea.Quit
+	case "esc":
+		switch {
+		case m.showingDetail:
+			m.showingDetail = false
+		case m.state == stateCustomInput:
+			m.state = stateVersionSelect
+			m.customInput.Reset()
+		case m.state == stateConfirm:
+			m.state = stateVersionSelect
+		}
 		return m, nil
-
-	case ExecuteResultMsg:
-		m.result = msg.Result
-		m.state = StateDone
-		return m, nil
-
-	case ErrorMsg:
-		m.err = msg.Err
-		m.state = StateError
-		return m, nil
-
-	case HookLineMsg:
-		// Add line to hook pane
-		if m.hookPane != nil {
-			m.hookPane.AddLine(msg.Line)
-		}
-		// Continue listening for more lines
-		return m, waitForHookLine(m.hookLineChan)
-
-	case HookStartMsg:
-		// Update hook pane with current hook info
-		if m.hookPane != nil {
-			m.hookPane.SetCurrentHook(msg.Hook, msg.Index, msg.Total)
-		}
-		return m, nil
-
-	case HookCompleteMsg:
-		m.clearHookCancel()
-		if !msg.Success {
-			// For post-push hooks, we use fail-open (warnings, not errors)
-			if m.hookPhase == hooks.PostPush {
-				// Add warning and continue
-				if m.result != nil {
-					m.result.PostPushWarnings = append(m.result.PostPushWarnings,
-						fmt.Sprintf("hook '%s' failed: %v", msg.Hook.Command, msg.Error))
-				}
-			} else {
-				m.err = msg.Error
-				m.state = StateError
-				return m, nil
-			}
-		}
-		// Move to next hook or complete
-		m.currentHookIdx++
-		if m.currentHookIdx < len(m.currentHooks) {
-			// Start next hook
-			return m, m.startNextHook()
-		}
-		// All hooks complete, proceed with execution
-		return m, m.continueExecution()
-
-	case TagCreatedMsg:
-		// Store result from message
-		m.result = &executor.Result{
-			TagName:    msg.TagName,
-			CommitHash: msg.CommitHash,
-			Pushed:     false,
-		}
-		// Tag created, run post-tag hooks
-		return m, m.startPostTagHooks()
-
-	case PushCompleteMsg:
-		// Mark as pushed
-		if m.result != nil {
-			m.result.Pushed = true
-		}
-		// Push complete, run post-push hooks
-		return m, m.startPostPushHooks()
-
-	case ExecuteStartMsg:
-		// Start the execution flow with pre-tag hooks
-		return m, m.startPreTagHooks()
 	}
 
-	// Handle text input updates
-	if m.state == StateCustomInput {
+	switch m.state {
+	case stateVersionSelect:
+		return m.handleSelectKey(key)
+	case stateCustomInput:
+		return m.handleInputKey(msg)
+	case stateConfirm:
+		return m.handleConfirmKey(key)
+	case stateExecutingHooks:
+		m.hookPane.scroll(key)
+	case stateDone, stateError:
+		return m, tea.Quit
+	case stateLoading, stateExecuting, statePushing:
+	}
+	return m, nil
+}
+
+// handleCtrlC quits, except while a release is running. Then a hook or a push takes two
+// presses to cancel, and tagging cannot be interrupted.
+func (m Model) handleCtrlC() (tea.Model, tea.Cmd) {
+	switch {
+	case m.state == stateExecuting:
+		return m, nil
+	case m.state != stateExecutingHooks && m.state != statePushing:
+		return m, tea.Quit
+	case m.cancelArmed():
+		m.cancel()
+		m.cancelPressed = time.Time{}
+		if m.state == stateExecutingHooks { // A push may still succeed, so wait for its result
+			m.err, m.state = errors.New("hook cancelled by user"), stateError
+		}
+	default:
+		m.cancelPressed = time.Now()
+	}
+	return m, nil
+}
+
+func (m Model) handleSelectKey(key string) (tea.Model, tea.Cmd) {
+	if m.showingDetail {
+		m.showingDetail = key != keyEnter
+		return m, nil
+	}
+	switch key {
+	case "tab", "shift+tab", "h", "l":
+		m.commitsFocused = !m.commitsFocused
+		return m, nil
+	}
+	if m.commitsFocused {
+		m.handleCommitsKey(key)
+		return m, nil
+	}
+
+	switch key {
+	case keyUp, "k":
+		m.selectedOption = max(m.selectedOption-1, 0)
+	case keyDown, "j":
+		m.selectedOption = min(m.selectedOption+1, len(m.options)-1)
+	case keyEnter, " ":
+		option := m.options[m.selectedOption]
+		if option.bump == version.BumpCustom {
+			m.state = stateCustomInput
+			m.customInput.Focus()
+			return m, textinput.Blink
+		}
+		m.confirm(option.newVersion)
+	}
+	return m, nil
+}
+
+func (m *Model) handleCommitsKey(key string) {
+	n, pane := len(m.commits), &m.commitsPane
+	secondG := m.waitingForG && key == "g"
+	m.waitingForG = key == "g" && !secondG
+	if n == 0 {
+		return
+	}
+	switch key {
+	case keyUp, "k":
+		if m.selectedCommit == 0 {
+			return
+		}
+		m.selectedCommit--
+		if m.selectedCommit < pane.offset {
+			pane.scrollTo(m.selectedCommit, n)
+		}
+	case keyDown, "j":
+		if m.selectedCommit == n-1 {
+			return
+		}
+		m.selectedCommit++
+		if m.selectedCommit >= pane.offset+pane.height {
+			pane.scrollTo(m.selectedCommit-pane.height+1, n)
+		}
+	case "g":
+		if secondG {
+			m.selectedCommit, pane.offset = 0, 0
+		}
+	case "G":
+		m.selectedCommit = n - 1
+		pane.scrollTo(n, n)
+	case keyEnter:
+		m.showingDetail = true
+	}
+}
+
+func (m Model) handleInputKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if msg.String() != keyEnter {
 		var cmd tea.Cmd
 		m.customInput, cmd = m.customInput.Update(msg)
 		return m, cmd
 	}
-
+	input := m.customInput.Value()
+	if input == "" {
+		return m, nil
+	}
+	if _, err := version.Parse(input); err != nil {
+		m.err = fmt.Errorf("invalid version: %s", input)
+		return m, nil
+	}
+	m.confirm(m.config.Prefix + strings.TrimPrefix(input, m.config.Prefix))
 	return m, nil
 }
 
-// handleCtrlC handles ctrl+c key press with double-press cancellation for hooks
-func (m Model) handleCtrlC() (tea.Model, tea.Cmd) {
-	if m.state == StateDone || m.state == StateError {
-		return m, tea.Quit
-	}
-	// Handle cancellation during hook execution
-	if m.state == StateExecutingHooks {
-		// Check if this is second ctrl+c within 3 seconds
-		if m.cancelPending && time.Since(m.cancelPendingTime) < 3*time.Second {
-			// Cancel the hook
-			m.clearHookCancel()
-			m.cancelPending = false
-			m.err = fmt.Errorf("hook cancelled by user")
-			m.state = StateError
-			return m, nil
-		}
-		// First ctrl+c - show warning
-		m.cancelPending = true
-		m.cancelPendingTime = time.Now()
-		return m, nil
-	}
-	// Don't allow quit during non-hook execution
-	if m.state == StateExecuting {
-		return m, nil
-	}
-	return m, tea.Quit
+func (m *Model) confirm(tagName string) {
+	m.tagName, m.selectedConfirm, m.state = tagName, 0, stateConfirm
 }
 
-func (m Model) handleKeyPress(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	switch msg.String() {
-	case "ctrl+c":
-		return m.handleCtrlC()
-
-	case "q":
-		if m.state == StateDone || m.state == StateError {
-			return m, tea.Quit
-		}
-		// Don't allow quit during execution states
-		if m.state == StateExecuting || m.state == StateExecutingHooks {
-			return m, nil
-		}
-		return m, tea.Quit
-
-	case "esc":
-		// Dismiss overlay if showing
-		if m.showingDetail {
-			m.showingDetail = false
-			return m, nil
-		}
-
-		switch m.state {
-		case StateVersionSelect:
-			// No action - this is the first screen now
-		case StateCustomInput:
-			m.state = StateVersionSelect
-			m.customInput.Reset()
-		case StateConfirm:
-			m.state = StateVersionSelect
-		case StateLoading, StateExecuting, StateExecutingHooks, StateDone, StateError:
-			// No action for these states
-		}
-		return m, nil
-
-	case "tab", "shift+tab", "h", "l":
-		// Toggle focus between panes in version select state
-		if m.state == StateVersionSelect && !m.showingDetail {
-			if m.focusedPane == PaneVersion {
-				m.focusedPane = PaneCommits
-			} else {
-				m.focusedPane = PaneVersion
-			}
-			return m, nil
-		}
+func (m Model) handleConfirmKey(key string) (tea.Model, tea.Cmd) {
+	if key == keyEnter || key == " " {
+		key = [...]string{"y", "n"}[m.selectedConfirm]
 	}
-
-	switch m.state {
-	case StateLoading:
-		// No key handling during loading
-		return m, nil
-	case StateVersionSelect:
-		return m.handleVersionSelectKeys(msg)
-	case StateCustomInput:
-		return m.handleCustomInputKeys(msg)
-	case StateConfirm:
-		return m.handleConfirmKeys(msg)
-	case StateExecuting:
-		// No key handling during execution
-		return m, nil
-	case StateExecutingHooks:
-		// Allow scrolling in hook output pane
-		return m.handleHookExecutionKeys(msg)
-	case StateDone, StateError:
-		return m, tea.Quit
-	}
-
-	return m, nil
-}
-
-func (m Model) handleVersionSelectKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	// Handle overlay dismiss first
-	if m.showingDetail {
-		if msg.String() == keyEnter || msg.String() == "esc" {
-			m.showingDetail = false
-			return m, nil
-		}
-		// Block other keys when overlay is showing
-		return m, nil
-	}
-
-	// Route arrow keys based on focused pane
-	if m.focusedPane == PaneCommits {
-		// Handle gg sequence for jump to top
-		if m.waitingForG {
-			m.waitingForG = false
-			if msg.String() == "g" && len(m.commits) > 0 {
-				// gg: jump to top
-				m.selectedCommitIndex = 0
-				m.commitsPane.SetContent(
-					RenderCommitListForViewport(m.commits, m.selectedCommitIndex),
-				)
-				m.commitsPane.SetYOffset(0)
-				return m, nil
-			}
-			// Not 'g', fall through to normal handling
-		}
-
-		// When commits pane is focused, move selection and scroll viewport
-		switch msg.String() {
-		case keyUp, keyK:
-			if m.selectedCommitIndex > 0 {
-				m.selectedCommitIndex--
-				// Update content to reflect new selection
-				m.commitsPane.SetContent(
-					RenderCommitListForViewport(m.commits, m.selectedCommitIndex),
-				)
-				// Scroll viewport to keep selection visible
-				if m.selectedCommitIndex < m.commitsPane.YOffset {
-					m.commitsPane.SetYOffset(m.selectedCommitIndex)
-				}
-			}
-			return m, nil
-		case keyDown, keyJ:
-			if m.selectedCommitIndex < len(m.commits)-1 {
-				m.selectedCommitIndex++
-				// Update content to reflect new selection
-				m.commitsPane.SetContent(
-					RenderCommitListForViewport(m.commits, m.selectedCommitIndex),
-				)
-				// Scroll viewport to keep selection visible
-				visibleEnd := m.commitsPane.YOffset + m.commitsPane.Height - 1
-				if m.selectedCommitIndex > visibleEnd {
-					m.commitsPane.SetYOffset(m.selectedCommitIndex - m.commitsPane.Height + 1)
-				}
-			}
-			return m, nil
-		case "g":
-			// Start gg sequence
-			m.waitingForG = true
-			return m, nil
-		case "G":
-			// Jump to bottom
-			if len(m.commits) > 0 {
-				m.selectedCommitIndex = len(m.commits) - 1
-				m.commitsPane.SetContent(
-					RenderCommitListForViewport(m.commits, m.selectedCommitIndex),
-				)
-				// Scroll to show selection at bottom of viewport
-				newOffset := max(m.selectedCommitIndex-m.commitsPane.Height+1, 0)
-				m.commitsPane.SetYOffset(newOffset)
-			}
-			return m, nil
-		case keyEnter:
-			// Enter on commits pane shows detail overlay
-			if len(m.commits) > 0 && m.selectedCommitIndex < len(m.commits) {
-				m.showingDetail = true
-			}
-			return m, nil
-		}
-		return m, nil
-	}
-
-	// Version pane is focused - handle version selection
-	switch msg.String() {
-	case keyUp, keyK:
-		if m.selectedOption > 0 {
-			m.selectedOption--
-		}
-	case keyDown, keyJ:
-		if m.selectedOption < len(m.versionOptions)-1 {
-			m.selectedOption++
-		}
-	case keyEnter, keySpace:
-		selected := m.versionOptions[m.selectedOption]
-		m.selectedBumpType = selected.BumpType
-
-		if selected.BumpType == version.BumpCustom {
-			m.state = StateCustomInput
-			m.customInput.Focus()
-			return m, textinput.Blink
-		}
-
-		m.newVersion = selected.NewVersion
-		m.state = StateConfirm
-		m.selectedConfirm = 0
-	}
-	return m, nil
-}
-
-func (m Model) handleCustomInputKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	// Handle Enter key for submission
-	if msg.String() == keyEnter {
-		customVer := m.customInput.Value()
-		if customVer == "" {
-			return m, nil
-		}
-
-		// Validate version
-		_, err := version.Parse(customVer)
-		if err != nil {
-			m.err = fmt.Errorf("invalid version: %s", customVer)
-			return m, nil
-		}
-
-		// Add prefix if not present
-		if !strings.HasPrefix(customVer, m.config.Prefix) {
-			m.newVersion = m.config.Prefix + customVer
-		} else {
-			m.newVersion = customVer
-		}
-
-		m.state = StateConfirm
-		m.selectedConfirm = 0
-		return m, nil
-	}
-
-	// Pass all other keys to the text input
-	var cmd tea.Cmd
-	m.customInput, cmd = m.customInput.Update(msg)
-	return m, cmd
-}
-
-func (m Model) handleHookExecutionKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	// Delegate scroll keys to hookPane
-	if m.hookPane != nil {
-		switch msg.String() {
-		case keyUp, keyK, keyDown, keyJ, "g", "G", "ctrl+u", "ctrl+d":
-			var cmd tea.Cmd
-			m.hookPane, cmd = m.hookPane.Update(msg)
-			return m, cmd
-		}
-	}
-	return m, nil
-}
-
-func (m Model) handleConfirmKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	switch msg.String() {
-	case keyUp, keyK, keyDown, keyJ, "tab":
-		m.selectedConfirm = 1 - m.selectedConfirm // Toggle between 0 and 1
-	case keyEnter, keySpace:
-		if m.selectedConfirm == 0 {
-			// Confirmed - execute
-			m.state = StateExecuting
-			return m, m.executeVersion
-		}
-		// Cancelled
-		m.state = StateVersionSelect
-	case "y", "Y":
-		m.state = StateExecuting
-		return m, m.executeVersion
+	switch key {
+	case keyUp, "k", keyDown, "j", "tab":
+		m.selectedConfirm = 1 - m.selectedConfirm
 	case "n", "N":
-		m.state = StateVersionSelect
+		m.state = stateVersionSelect
+	case "y", "Y":
+		cmd := m.startPhase(hooks.PreTag)
+		return m, cmd
 	}
 	return m, nil
 }
 
-func (m Model) executeVersion() tea.Msg {
-	// Start pre-tag hooks (which will chain to tagging, post-tag, push, post-push)
-	return ExecuteStartMsg{}
+// startPhase runs the hooks of a phase, or moves on if there are none.
+func (m *Model) startPhase(phase hooks.Phase) tea.Cmd {
+	commands := map[hooks.Phase][]string{
+		hooks.PreTag:   m.config.PreTagHooks,
+		hooks.PostTag:  m.config.PostTagHooks,
+		hooks.PostPush: m.config.PostPushHooks,
+	}[phase]
+	if m.config.NoHooks || len(commands) == 0 {
+		return m.finishPhase(phase)
+	}
+	if m.hookPane == nil {
+		m.hookPane = newHookPane(m.hookPaneSize())
+	}
+	m.hookPane.clear()
+	m.phase, m.commands, m.commandIndex = phase, commands, 0
+	m.state = stateExecutingHooks
+	return m.startHook()
 }
 
-// View renders the UI
-func (m Model) View() string {
-	var sb strings.Builder
-
-	// Header
-	sb.WriteString(TitleStyle.Render("🎃 bumpkin"))
-	sb.WriteString("\n")
-
-	if m.config.DryRun {
-		sb.WriteString(DryRunStyle.Render(" DRY RUN "))
-		sb.WriteString("\n")
-	}
-	sb.WriteString("\n")
-
-	switch m.state {
-	case StateLoading:
-		sb.WriteString(m.spinner.View())
-		sb.WriteString(" Loading repository...")
-
-	case StateVersionSelect:
-		sb.WriteString(m.renderVersionSelectView())
-
-		// Render overlay on top if showing detail
-		if m.showingDetail && len(m.commits) > 0 && m.selectedCommitIndex < len(m.commits) {
-			commit := m.commits[m.selectedCommitIndex]
-			overlay := RenderCommitDetailOverlay(commit, m.width, m.height)
-			return overlay
-		}
-
-	case StateCustomInput:
-		sb.WriteString(m.renderCustomInputView())
-
-	case StateConfirm:
-		sb.WriteString(m.renderConfirmView())
-
-	case StateExecuting:
-		sb.WriteString(m.spinner.View())
-		sb.WriteString(" Creating tag...")
-
-	case StateExecutingHooks:
-		sb.WriteString(m.renderHookExecutionView())
-
-	case StateDone:
-		sb.WriteString(m.renderDoneView())
-
-	case StateError:
-		sb.WriteString(RenderError(m.err))
-	}
-
-	// Footer with help
-	sb.WriteString("\n")
-	sb.WriteString(m.renderHelp())
-
-	return sb.String()
-}
-
-func (m Model) renderVersionSelectView() string {
-	var sb strings.Builder
-
-	fmt.Fprintf(&sb, "Current version: %s\n\n",
-		CurrentVersionStyle.Render(m.currentVersion.StringWithPrefix(m.config.Prefix)),
-	)
-
-	// Dual-pane layout: commits pane (top) + version pane (bottom)
-
-	// Commits pane with border based on focus
-	commitsBorderStyle := UnfocusedBorderStyle
-	if m.focusedPane == PaneCommits {
-		commitsBorderStyle = FocusedBorderStyle
-	}
-
-	// Build commits pane header with selection indicator
-	var commitsHeader string
-	if len(m.commits) > 0 {
-		// Show selected commit position
-		commitsHeader = fmt.Sprintf(
-			" Commits [%d/%d] ",
-			m.selectedCommitIndex+1, len(m.commits),
-		)
-	} else {
-		commitsHeader = " Commits "
-	}
-
-	// Render commits pane content
-	var commitsContent string
-	if len(m.commits) > 0 {
-		commitsContent = m.commitsPane.View()
-	} else {
-		commitsContent = WarningStyle.Render("No new commits")
-	}
-
-	// Apply border and width to commits pane
-	commitsPaneWidth := max(m.width-2, 20) // Account for left/right margins
-	commitsBox := commitsBorderStyle.
-		Width(commitsPaneWidth).
-		Render(commitsHeader + "\n" + commitsContent)
-
-	sb.WriteString(commitsBox)
-	sb.WriteString("\n")
-
-	// Version pane with border based on focus
-	versionBorderStyle := UnfocusedBorderStyle
-	if m.focusedPane == PaneVersion {
-		versionBorderStyle = FocusedBorderStyle
-	}
-
-	// Build version pane content
-	versionHeader := " Version "
-	versionContent := SubtitleStyle.Render(" Select version bump:") + "\n" +
-		RenderVersionSelector(m.versionOptions, m.selectedOption)
-
-	// Apply border and width to version pane
-	versionBox := versionBorderStyle.
-		Width(commitsPaneWidth).
-		Render(versionHeader + "\n" + versionContent)
-
-	sb.WriteString(versionBox)
-
-	return sb.String()
-}
-
-func (m Model) renderCustomInputView() string {
-	var sb strings.Builder
-
-	sb.WriteString(SubtitleStyle.Render("Enter custom version:"))
-	sb.WriteString("\n\n")
-	fmt.Fprintf(&sb, "  %s%s\n", m.config.Prefix, m.customInput.View())
-
-	if m.err != nil {
-		sb.WriteString("\n")
-		sb.WriteString(ErrorStyle.Render(fmt.Sprintf("  %s", m.err.Error())))
-		// Note: error is displayed but not cleared here since View() is immutable
-		// The error will be cleared on the next key press that sets a new error or succeeds
-	}
-
-	return sb.String()
-}
-
-func (m Model) renderConfirmView() string {
-	return RenderConfirmation(
-		m.currentVersion.String(),
-		strings.TrimPrefix(m.newVersion, m.config.Prefix),
-		m.newVersion,
-		len(m.commits),
-		m.config.Remote,
-		m.config.NoPush,
-		m.config.DryRun,
-		m.selectedConfirm,
-	)
-}
-
-func (m Model) renderHookExecutionView() string {
-	var sb strings.Builder
-
-	// Show current phase
-	phaseLabel := "Running hooks"
-	switch m.hookPhase {
+// finishPhase starts the step that follows a phase.
+func (m *Model) finishPhase(phase hooks.Phase) tea.Cmd {
+	switch phase {
 	case hooks.PreTag:
-		phaseLabel = "Running pre-tag hooks"
+		m.state = stateExecuting
+		return m.createTag
 	case hooks.PostTag:
-		phaseLabel = "Running post-tag hooks"
+		if !m.config.NoPush && m.hasRemote {
+			return m.startPush()
+		}
 	case hooks.PostPush:
-		phaseLabel = "Running post-push hooks"
 	}
-
-	sb.WriteString(m.spinner.View())
-	sb.WriteString(" ")
-	sb.WriteString(SubtitleStyle.Render(phaseLabel))
-	sb.WriteString("\n")
-
-	// Show cancellation warning if pending
-	if m.cancelPending && time.Since(m.cancelPendingTime) < 3*time.Second {
-		sb.WriteString(WarningStyle.Render("  Press ctrl+c again to cancel"))
-		sb.WriteString("\n")
-	}
-	sb.WriteString("\n")
-
-	// Render hook output pane
-	if m.hookPane != nil {
-		sb.WriteString(m.hookPane.View())
-	}
-
-	return sb.String()
+	m.state = stateDone
+	return nil
 }
 
-func (m Model) renderDoneView() string {
-	if m.result == nil {
-		return ""
-	}
+func (m *Model) startHook() tea.Cmd {
+	command := m.commands[m.commandIndex]
+	m.hookPane.header = hookHeader(m.phase, m.commandIndex, len(m.commands), command)
+	m.cancelPressed = time.Time{}
 
-	summary := &ExecutionSummary{
-		TagName:          m.result.TagName,
-		CommitHash:       m.result.CommitHash,
-		Pushed:           m.result.Pushed,
-		Remote:           m.config.Remote,
-		PostPushWarnings: m.result.PostPushWarnings,
-	}
-
-	return RenderSuccess(summary)
-}
-
-func (m Model) renderHelp() string {
-	var help string
-
-	switch m.state {
-	case StateLoading:
-		help = "loading..."
-	case StateVersionSelect:
-		help = "↑/↓/j/k: navigate • h/l/tab: switch pane • gg/G: top/bottom • enter: select • q: quit"
-	case StateCustomInput:
-		help = "enter: confirm • esc: back"
-	case StateConfirm:
-		help = "↑/↓: select • enter: confirm • y/n: yes/no • esc: back"
-	case StateExecuting:
-		help = "please wait..."
-	case StateExecutingHooks:
-		help = "↑/↓/j/k: scroll output • running hooks..."
-	case StateDone, StateError:
-		// Help text already included in RenderSuccess/RenderError
-		return ""
-	}
-
-	return HelpStyle.Render(help)
-}
-
-// waitForHookLine returns a tea.Cmd that waits for output lines from a hook
-func waitForHookLine(lineChan chan hooks.OutputLine) tea.Cmd {
-	return func() tea.Msg {
-		line, ok := <-lineChan
-		if !ok {
-			return nil // Channel closed
-		}
-		return HookLineMsg{Line: line}
-	}
-}
-
-// waitForHookDone returns a tea.Cmd that waits for hook completion
-func waitForHookDone(doneChan chan hooks.HookResult) tea.Cmd {
-	return func() tea.Msg {
-		result, ok := <-doneChan
-		if !ok {
-			return nil // Channel closed
-		}
-		return HookCompleteMsg{
-			Hook:     result.Hook,
-			Success:  result.Success,
-			Error:    result.Error,
-			Duration: result.Duration,
-		}
-	}
-}
-
-// startNextHook starts the next hook in the sequence and returns the tea.Cmd
-func (m *Model) startNextHook() tea.Cmd {
-	if m.currentHookIdx >= len(m.currentHooks) {
-		return nil
-	}
-
-	hook := m.currentHooks[m.currentHookIdx]
-
-	// Reset cancel state for new hook
-	m.cancelPending = false
-
-	// Create hook context
-	hookCtx := &hooks.HookContext{
-		TagName:         m.newVersion,
-		PreviousVersion: m.currentVersion.String(),
-		Version:         strings.TrimPrefix(m.newVersion, m.config.Prefix),
+	var ctx context.Context
+	ctx, m.cancel = context.WithCancel(context.Background())
+	lines, done := hooks.Stream(ctx, command, hooks.Context{
+		Version:         strings.TrimPrefix(m.tagName, m.config.Prefix),
+		PreviousVersion: m.current.String(),
+		TagName:         m.tagName,
 		Prefix:          m.config.Prefix,
 		Remote:          m.config.Remote,
 		DryRun:          m.config.DryRun,
-	}
+		Dir:             m.config.HookDir,
+	})
+	m.hookLines = lines
+	return tea.Batch(m.spinner.Tick, waitForLine(lines), func() tea.Msg {
+		return hookDoneMsg{<-done}
+	})
+}
 
+func waitForLine(lines <-chan hooks.OutputLine) tea.Cmd {
+	return func() tea.Msg {
+		if line, ok := <-lines; ok {
+			return hookLineMsg(line)
+		}
+		return nil
+	}
+}
+
+func (m *Model) finishHook(err error) tea.Cmd {
+	m.cancel()
+	if err != nil {
+		if m.phase != hooks.PostPush {
+			m.err, m.state = err, stateError
+			return nil
+		}
+		m.warnings = append(m.warnings,
+			fmt.Sprintf("hook '%s' failed: %v", m.commands[m.commandIndex], err))
+	}
+	m.commandIndex++
+	if m.commandIndex < len(m.commands) {
+		return m.startHook()
+	}
+	return m.finishPhase(m.phase)
+}
+
+func (m Model) createTag() tea.Msg {
+	head, err := m.config.Repository.GetHEAD()
+	if err != nil {
+		return errorMsg{fmt.Errorf("failed to get HEAD: %w", err)}
+	}
+	if !m.config.DryRun {
+		message := "Release " + strings.TrimPrefix(m.tagName, m.config.Prefix)
+		if err := m.config.Repository.CreateTag(m.tagName, message); err != nil {
+			return errorMsg{fmt.Errorf("failed to create tag: %w", err)}
+		}
+	}
+	return tagCreatedMsg{head}
+}
+
+func (m *Model) startPush() tea.Cmd {
+	m.state, m.cancelPressed = statePushing, time.Time{}
 	ctx, cancel := context.WithCancel(context.Background())
-	m.hookCancelFunc = cancel
-
-	// Start streaming hook execution
-	lineChan, doneChan := hooks.RunHookStreaming(ctx, hook, hookCtx)
-	m.hookLineChan = lineChan
-	m.hookDoneChan = doneChan
-
-	// Update hookPane with current hook info
-	if m.hookPane != nil {
-		m.hookPane.SetCurrentHook(hook, m.currentHookIdx, len(m.currentHooks))
-	}
-
-	// Return commands to listen for output and completion, plus spinner
-	return tea.Batch(
-		m.spinner.Tick,
-		waitForHookLine(lineChan),
-		waitForHookDone(doneChan),
-	)
-}
-
-// clearHookCancel cancels and clears the current hook's cancel func, if any.
-// Safe to call multiple times.
-func (m *Model) clearHookCancel() {
-	if m.hookCancelFunc != nil {
-		m.hookCancelFunc()
-		m.hookCancelFunc = nil
-	}
-}
-
-// continueExecution proceeds with the execution after hooks complete
-func (m *Model) continueExecution() tea.Cmd {
-	// Determine what to do next based on hook phase
-	switch m.hookPhase {
-	case hooks.PreTag:
-		// Pre-tag hooks done, now execute the actual tagging
-		return m.doTagging
-	case hooks.PostTag:
-		// Post-tag hooks done, check if we need to push
-		if m.config.NoPush || !m.hasRemote {
-			m.state = StateDone
-			return nil
+	m.cancel = cancel
+	repo, tag, remote, dryRun := m.config.Repository, m.tagName, m.config.Remote, m.config.DryRun
+	return func() tea.Msg {
+		defer cancel()
+		if dryRun {
+			return tagPushedMsg{}
 		}
-		// Push and then run post-push hooks
-		return m.doPushAndPostPush
-	case hooks.PostPush:
-		// All done
-		m.state = StateDone
-		return nil
-	default:
-		m.state = StateDone
-		return nil
-	}
-}
-
-// calculateHookPaneDimensions returns the width and height for the hook pane
-// based on the current window dimensions
-func (m *Model) calculateHookPaneDimensions() (width, height int) {
-	// Calculate pane dimensions - cap height to maintain consistent layout
-	headerHeight := 4 // title + phase label + spacing
-	footerHeight := 2 // help text
-	availableHeight := m.height - headerHeight - footerHeight
-
-	// Cap pane height to ~60% of available space (min 10, max 20 lines)
-	height = min(max(availableHeight*60/100, 10), 20)
-	width = max(m.width-4, 40)
-
-	return width, height
-}
-
-// initHookPane initializes the hook output pane with current dimensions
-func (m *Model) initHookPane() {
-	width, height := m.calculateHookPaneDimensions()
-	m.hookPane = NewHookPane(width, height)
-}
-
-// startPreTagHooks initializes and starts pre-tag hook execution
-func (m *Model) startPreTagHooks() tea.Cmd {
-	if m.config.NoHooks || len(m.config.PreTagHooks) == 0 {
-		// No pre-tag hooks, proceed directly to tagging
-		return m.doTagging
-	}
-
-	// Initialize hook pane
-	m.initHookPane()
-
-	// Set up pre-tag hooks
-	m.currentHooks = hooks.CreateHooks(m.config.PreTagHooks, hooks.PreTag)
-	m.currentHookIdx = 0
-	m.hookPhase = hooks.PreTag
-	m.state = StateExecutingHooks
-
-	return m.startNextHook()
-}
-
-// startPostTagHooks initializes and starts post-tag hook execution
-func (m *Model) startPostTagHooks() tea.Cmd {
-	if m.config.NoHooks || len(m.config.PostTagHooks) == 0 {
-		// No post-tag hooks, check if we need to push
-		if m.config.NoPush || !m.hasRemote {
-			m.state = StateDone
-			return nil
+		err := repo.PushTag(ctx, tag, remote)
+		switch {
+		case errors.Is(err, context.Canceled):
+			return errorMsg{
+				fmt.Errorf("push cancelled by user, but the tag %s exists locally", tag),
+			}
+		case err != nil:
+			return errorMsg{fmt.Errorf("failed to push tag: %w", err)}
 		}
-		return m.doPushAndPostPush
+		return tagPushedMsg{}
 	}
-
-	// Initialize hook pane if not already done, or clear it for new phase
-	if m.hookPane == nil {
-		m.initHookPane()
-	} else {
-		m.hookPane.Clear() // Clear buffer for new phase
-	}
-
-	// Set up post-tag hooks
-	m.currentHooks = hooks.CreateHooks(m.config.PostTagHooks, hooks.PostTag)
-	m.currentHookIdx = 0
-	m.hookPhase = hooks.PostTag
-	m.state = StateExecutingHooks
-
-	return m.startNextHook()
-}
-
-// startPostPushHooks initializes and starts post-push hook execution
-func (m *Model) startPostPushHooks() tea.Cmd {
-	if m.config.NoHooks || len(m.config.PostPushHooks) == 0 {
-		m.state = StateDone
-		return nil
-	}
-
-	// Initialize hook pane if not already done, or clear it for new phase
-	if m.hookPane == nil {
-		m.initHookPane()
-	} else {
-		m.hookPane.Clear() // Clear buffer for new phase
-	}
-
-	// Set up post-push hooks
-	m.currentHooks = hooks.CreateHooks(m.config.PostPushHooks, hooks.PostPush)
-	m.currentHookIdx = 0
-	m.hookPhase = hooks.PostPush
-	m.state = StateExecutingHooks
-
-	return m.startNextHook()
-}
-
-// doTagging creates the git tag
-func (m Model) doTagging() tea.Msg {
-	newVerStr := strings.TrimPrefix(m.newVersion, m.config.Prefix)
-
-	// Get HEAD commit hash first
-	headHash, err := m.config.Repository.GetHEAD()
-	if err != nil {
-		return ErrorMsg{Err: fmt.Errorf("failed to get HEAD: %w", err)}
-	}
-
-	if m.config.DryRun {
-		// Dry run - just pretend we created the tag
-		return TagCreatedMsg{
-			TagName:    m.newVersion,
-			CommitHash: headHash.String(),
-		}
-	}
-
-	// Create the tag
-	err = m.config.Repository.CreateTag(m.newVersion, fmt.Sprintf("Release %s", newVerStr))
-	if err != nil {
-		return ErrorMsg{Err: fmt.Errorf("failed to create tag: %w", err)}
-	}
-
-	return TagCreatedMsg{
-		TagName:    m.newVersion,
-		CommitHash: headHash.String(),
-	}
-}
-
-// doPushAndPostPush pushes the tag and starts post-push hooks
-func (m Model) doPushAndPostPush() tea.Msg {
-	if m.config.DryRun {
-		return PushCompleteMsg{}
-	}
-
-	// Push the tag
-	err := m.config.Repository.PushTag(context.Background(), m.newVersion, m.config.Remote)
-	if err != nil {
-		return ErrorMsg{Err: fmt.Errorf("failed to push tag: %w", err)}
-	}
-
-	return PushCompleteMsg{}
-}
-
-// Run starts the TUI
-func Run(cfg Config) error {
-	p := tea.NewProgram(New(cfg))
-	_, err := p.Run()
-	return err
 }

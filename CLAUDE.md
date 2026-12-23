@@ -43,6 +43,7 @@ internal/
   conventional/    # Conventional commit parsing
   executor/        # Tag creation and push execution
   git/             # Git repository operations (go-git)
+  gittest/         # Git repositories for tests, built with the git command
   hooks/           # Hook execution and output streaming
   tui/             # BubbleTea TUI components
   version/         # Semver parsing and bumping
@@ -90,7 +91,11 @@ just dry-conventional  # Dry run with conventional commit analysis
 
 - Use `testify/assert` and `testify/require` for assertions
 - Tests are in `*_test.go` files alongside implementation
-- Run specific tests: `go test ./internal/hooks/... -run TestRunHook`
+- Run specific tests: `go test ./internal/hooks/... -run TestEnvironment`
+- `TestCounterexample_*` documents a known bug and passes while the bug exists. When you fix the bug, turn the test around.
+- `internal/tui/explore_test.go` visits every reachable UI state. Add new invariants to `violation`.
+- `internal/version/bump.smt2` proves the bump rules with z3. The tests are skipped without z3.
+- After a wanted UI change, run `go test ./internal/tui -run TestScreens -update`
 
 <!-- MANUAL ADDITIONS START -->
 <!-- MANUAL ADDITIONS END -->

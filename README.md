@@ -115,7 +115,7 @@ bumpkin --patch --yes --remote upstream
 
 ## Configuration
 
-Create `.bumpkin.yaml` in your repository root:
+Create `.bumpkin.yaml` in your repository root. It also applies when you run `bumpkin` in a subdirectory, unless a config file is nearer or the repository belongs to another user. Hooks run in the directory of that file. With `--config`, they run in the current directory.
 
 ```yaml
 # Tag prefix (default: "v")
@@ -152,7 +152,7 @@ pre-tag → create tag → post-tag → push → post-push
 | Phase | Behavior on Failure |
 |-------|---------------------|
 | `pre-tag` | Aborts - tag not created |
-| `post-tag` | Aborts - tag already created |
+| `post-tag` | Aborts - tag already created, but not pushed |
 | `post-push` | Warning - tag already pushed (fail-open) |
 
 **Note:** `post-push` hooks use fail-open behavior: if a hook fails, subsequent hooks still execute and warnings are reported. This is ideal for notifications where you don't want one failing webhook to block others.
@@ -169,7 +169,7 @@ Hooks receive these environment variables:
 | `BUMPKIN_PREFIX` | Tag prefix |
 | `BUMPKIN_REMOTE` | Remote name |
 | `BUMPKIN_COMMIT` | Commit hash being tagged |
-| `BUMPKIN_DRY_RUN` | "true" if dry run mode |
+| `BUMPKIN_DRY_RUN` | Always "false", because a dry run skips hooks |
 
 ## Exit Codes
 
