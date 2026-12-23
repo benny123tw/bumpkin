@@ -234,11 +234,20 @@ func TestOutput(t *testing.T) {
 			name: "failure", config: "hooks: {pre-tag: ['exit 3']}",
 			err: "bump failed: pre-tag hook failed: " + warning,
 		},
+		{
+			name: "push fails", config: "remote: broken", created: true,
+			err: "bump failed: failed to push tag: failed to push tag: exit status 128: ",
+		},
+		{
+			name: "post-tag fails", config: "hooks: {post-tag: ['exit 3']}", created: true, pushed: true,
+			err: "bump failed: post-tag hook failed (tag already created): " + warning,
+		},
 	} {
 		for _, asJSON := range []bool{false, true} {
 			t.Run(fmt.Sprint(c.name, asJSON), func(t *testing.T) {
 				repo := setup(t)
 				remote := repo.AddRemote("origin")
+				repo.Git("remote", "add", "broken", "/dev/null/none")
 				repo.Write(".bumpkin.yaml", c.config)
 				args := append([]string{"--patch", "--yes"}, c.args...)
 				if asJSON {
@@ -246,7 +255,7 @@ func TestOutput(t *testing.T) {
 				}
 				stdout, _, err := bumpkin(t, args...)
 				if c.err != "" {
-					require.EqualError(t, err, c.err)
+					require.ErrorContains(t, err, c.err)
 					assert.Equal(t, ExitGeneralError, exitCode(err))
 				} else {
 					require.NoError(t, err)
@@ -270,10 +279,7 @@ func TestOutput(t *testing.T) {
 					want["post_push_warnings"] = []any{warning}
 				}
 				if c.err != "" {
-					want["error"] = c.err
-					for _, name := range []string{"previous_version", "new_version", "tag_name", "commit_hash"} {
-						want[name] = ""
-					}
+					want["error"] = err.Error()
 				}
 				var got map[string]any
 				require.NoError(t, json.Unmarshal([]byte(stdout), &got), stdout)
@@ -371,15 +377,6 @@ func TestCounterexample_JSONIsNotAlwaysJSON(t *testing.T) {
 	stdout, _, err = bumpkin(t, "--patch", "--json", "--yes", "--no-push")
 	require.NoError(t, err)
 	assert.True(t, strings.HasPrefix(stdout, "testing\n{"), "the output of hooks comes first")
-}
-
-func TestCounterexample_JSONDeniesTheTagIfThePushFails(t *testing.T) {
-	repo := setup(t) // Without a remote named origin
-	repo.Git("remote", "add", "origin", "/dev/null/none")
-	stdout, _, err := bumpkin(t, "--patch", "--json", "--yes")
-	require.ErrorContains(t, err, "failed to push tag")
-	assert.Contains(t, stdout, `"tag_created": false`)
-	assert.Contains(t, repo.Lines("tag"), "v1.2.4")
 }
 
 // The contract lists 4 (no commits), 5 (cancelled) and 6 (hook failed).

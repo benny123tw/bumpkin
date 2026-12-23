@@ -138,7 +138,7 @@ func (o *rootOptions) run(cmd *cobra.Command) error {
 	}
 	result, err := executor.Execute(cmd.Context(), *req)
 	if err != nil {
-		return o.fail(cmd, ExitGeneralError, "bump failed", err)
+		return o.failWith(cmd, result, ExitGeneralError, "bump failed", err)
 	}
 	if o.json {
 		return o.printJSON(cmd, result, nil)
@@ -205,10 +205,20 @@ func (o *rootOptions) askForYes(cmd *cobra.Command) error {
 
 // fail returns an error with an exit code, after printing it as JSON if requested.
 func (o *rootOptions) fail(cmd *cobra.Command, code int, message string, err error) error {
+	return o.failWith(cmd, nil, code, message, err)
+}
+
+// failWith is fail for a release that may have got as far as result, which can be nil.
+func (o *rootOptions) failWith(
+	cmd *cobra.Command, result *executor.Result, code int, message string, err error,
+) error {
 	exitErr := &ExitError{Code: code, Message: message, Err: err}
 	if o.json {
+		if result == nil {
+			result = &executor.Result{}
+		}
 		//nolint:errcheck // The original error matters more
-		o.printJSON(cmd, &executor.Result{}, exitErr)
+		o.printJSON(cmd, result, exitErr)
 	}
 	return exitErr
 }
