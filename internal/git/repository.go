@@ -52,9 +52,9 @@ func open(path string) (*Repository, error) {
 		repoFS = dotgit.NewRepositoryFilesystem(dir, osfs.New(resolvePath(gitDir, target)))
 	}
 
-	// Without KeepDescriptors go-git reopens the packfile for every object it reads.
+	// Without an open packfile go-git reopens it for every object it reads.
 	storage := filesystem.NewStorageWithOptions(
-		repoFS, cache.NewObjectLRUDefault(), filesystem.Options{KeepDescriptors: true},
+		repoFS, cache.NewObjectLRUDefault(), filesystem.Options{MaxOpenDescriptors: 32},
 	)
 	worktree := osfs.New(root)
 	repo, err := gogit.Open(tolerantStorage{storage}, worktree)

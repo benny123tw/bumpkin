@@ -21,8 +21,9 @@ type Commit struct {
 	Timestamp time.Time
 }
 
-// maxClockSkew is how much older than its parent a commit may be. Committers' clocks differ.
-const maxClockSkew = 24 * time.Hour
+// slack is how many released commits to read beyond the oldest commit that is not, since
+// clocks differ and a commit can be older than its parent. Git itself reads 5.
+const slack = 1000
 
 // CommitsSince returns the commits that HEAD contains and tag does not, newest first, or
 // the whole history when tag is nil. It is what "git log tag..HEAD" shows.
@@ -114,6 +115,7 @@ func (w *walk) run() ([]*object.Commit, error) {
 	unreleased := func(c *object.Commit) bool { return !w.released[c.Hash] }
 	var found []*object.Commit
 	var oldest time.Time // In found
+	var extra int
 	for len(w.queue) > 0 {
 		last := len(w.queue) - 1
 		commit := w.queue[last]
@@ -125,8 +127,10 @@ func (w *walk) run() ([]*object.Commit, error) {
 				oldest = commit.Committer.When
 			}
 		} else if !slices.ContainsFunc(w.queue, unreleased) &&
-			(len(found) == 0 || commit.Committer.When.Before(oldest.Add(-maxClockSkew))) {
-			break // All that is left is too old to contain anything in found
+			(len(found) == 0 || commit.Committer.When.Before(oldest)) {
+			if extra++; len(found) == 0 || extra > slack {
+				break // What is left contains nothing in found
+			}
 		}
 		if slices.Contains(w.shallow, commit.Hash) {
 			continue

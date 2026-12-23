@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"maps"
 	"math/rand/v2"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -173,14 +175,14 @@ func ancestors(commits []gittest.Commit, i int) map[int]bool {
 
 // TestCommitsSinceAnyTag tags every commit of random histories, in and outside of HEAD, and
 // compares the result with the definition: what HEAD contains and the tag does not.
-// Histories take from a day to two months, and clocks are up to a day off.
+// Histories take from a day to two months, and clocks are up to a year off.
 func TestCommitsSinceAnyTag(t *testing.T) {
 	const day = 24 * 60 * 60
 	for seed := range uint64(40) {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
 			t.Parallel()
 			r := rand.New(rand.NewPCG(seed, 0)) //nolint:gosec // Reproducible test data
-			step, skew := []int{0, day / 10, 2 * day}[r.IntN(3)], []int{1, day}[r.IntN(2)]
+			step, skew := []int{0, day / 10, 2 * day}[r.IntN(3)], []int{1, day, 365 * day}[r.IntN(3)]
 			commits := make([]gittest.Commit, 2+r.IntN(30))
 			for i := range commits {
 				c := gittest.Commit{
@@ -221,6 +223,29 @@ func TestCommitsSinceAnyTag(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestManyPackfiles checks that a history in more packfiles than a process may open can be
+// read. The limit needs a process of its own.
+func TestManyPackfiles(t *testing.T) {
+	const packs, limit = 60, "50"
+	if os.Getenv("MANY_PACKFILES") != "" {
+		assert.Len(t, hashes(t, mustOpen(t, "."), nil), packs)
+		return
+	}
+	repo := gittest.New(t)
+	repo.Git("config", "maintenance.auto", "false") // It would combine the packfiles
+	repo.Git("config", "gc.auto", "0")
+	for i := range packs {
+		repo.Git("commit", "-q", "--allow-empty", "-m", fmt.Sprint(i))
+		repo.Git("repack", "-q", "-d")
+	}
+	//nolint:gosec // The test starts itself
+	cmd := exec.CommandContext(t.Context(), "sh", "-c",
+		"ulimit -n "+limit+` && exec "$0" -test.run='^TestManyPackfiles$'`, os.Args[0])
+	cmd.Dir, cmd.Env = repo.Dir, append(os.Environ(), "MANY_PACKFILES=1")
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, string(out))
 }
 
 // TestCommitsSinceUnusualTags covers a tag of a tag, and one that is not of a commit.
