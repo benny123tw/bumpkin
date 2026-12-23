@@ -4,11 +4,13 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -75,6 +77,36 @@ func TestStreamDeliversEveryLine(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, want, [2][]string{stdout, stderr})
 	}
+}
+
+// TestLinesOfAnyLength checks that long lines are broken up, lose nothing and do not block
+// the hook.
+func TestLinesOfAnyLength(t *testing.T) {
+	const limit = bufio.MaxScanTokenSize
+	for _, length := range []int{limit - 2, limit - 1, limit, limit + 1, 2 * limit, 5*limit + 7} {
+		script := fmt.Sprintf("head -c %d /dev/zero | tr '\\0' x; echo; echo after", length)
+		stdout, stderr, err := collect(t, script, Context{})
+		require.NoError(t, err)
+		assert.Empty(t, stderr)
+		last := len(stdout) - 1
+		assert.Equal(t, "after", stdout[last])
+		assert.Equal(t, strings.Repeat("x", length), strings.Join(stdout[:last], ""))
+		for _, line := range stdout {
+			assert.LessOrEqual(t, len(line), limit)
+		}
+	}
+}
+
+// TestReadErrorsAreReported covers f8f34ad.
+func TestReadErrorsAreReported(t *testing.T) {
+	lines := make(chan OutputLine, 2)
+	sendLines(
+		io.MultiReader(strings.NewReader("a\n"), iotest.ErrReader(io.ErrClosedPipe)),
+		false,
+		lines,
+	)
+	assert.Equal(t, OutputLine{"a", false}, <-lines)
+	assert.Equal(t, OutputLine{"[scanner error: io: read/write on closed pipe]", true}, <-lines)
 }
 
 func TestLastLineNeedsNoNewline(t *testing.T) {
@@ -144,27 +176,6 @@ func TestCancellation(t *testing.T) {
 }
 
 // The tests below document invariants that do not hold. Each passes while the bug exists.
-
-// The scanner error itself is reported (f8f34ad), but then nobody reads the pipe, so the
-// hook blocks forever once the pipe is full.
-func TestCounterexample_LongLineHangsTheHook(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	command := fmt.Sprintf("exec head -c %d /dev/zero", 4*bufio.MaxScanTokenSize)
-	lines, done := Stream(ctx, command, Context{})
-	select {
-	case line := <-lines:
-		assert.Equal(t, OutputLine{"[scanner error: bufio.Scanner: token too long]", true}, line)
-	case <-time.After(10 * time.Second):
-		t.Fatal("the error is not reported")
-	}
-	select {
-	case err := <-done:
-		t.Errorf("the hook finished: %v", err)
-	case <-time.After(500 * time.Millisecond):
-	}
-	cancel()
-	require.Error(t, <-done)
-}
 
 func TestCounterexample_CancellingLeavesChildrenRunning(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "survivor")

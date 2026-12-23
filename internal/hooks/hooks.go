@@ -147,10 +147,21 @@ func stream(cmd *exec.Cmd, lines chan<- OutputLine) error {
 
 func sendLines(pipe io.Reader, stderr bool, lines chan<- OutputLine) {
 	scanner := bufio.NewScanner(pipe)
+	scanner.Split(splitLines)
 	for scanner.Scan() {
 		lines <- OutputLine{Text: scanner.Text(), Stderr: stderr}
 	}
 	if err := scanner.Err(); err != nil {
 		lines <- OutputLine{Text: fmt.Sprintf("[scanner error: %v]", err), Stderr: true}
 	}
+}
+
+// splitLines is bufio.ScanLines, but breaks lines that do not fit in the scanner's buffer.
+// The scanner would stop at such a line, and a hook blocks when nobody reads its output.
+func splitLines(data []byte, atEOF bool) (advance int, token []byte, err error) {
+	advance, token, err = bufio.ScanLines(data, atEOF)
+	if advance == 0 && len(data) >= bufio.MaxScanTokenSize {
+		return len(data), data, nil
+	}
+	return advance, token, err
 }
