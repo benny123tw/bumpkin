@@ -232,6 +232,7 @@ func TestCustomVersion(t *testing.T) {
 func TestBreakingCommitsAreMarked(t *testing.T) {
 	lipgloss.SetColorProfile(termenv.ANSI256) // Escape codes must not move the text
 	defer lipgloss.SetColorProfile(termenv.Ascii)
+	badge := regexp.MustCompile(`│  (\w+ )?BREAKING  `)
 	for message, want := range map[string]string{
 		"feat: x": "feat : x", "feat(api): x": "feat : x", "fix: x\n\nbody": "fix : x", "x": "x",
 		"feat!: x": "feat! : x", "feat(api)!: x": "feat! : x", "wat!: x": "wat : x",
@@ -246,8 +247,8 @@ func TestBreakingCommitsAreMarked(t *testing.T) {
 		assert.Equal(t, breaking, strings.Contains(line, "! : "), "%q: %s", message, line)
 		u := newUI(executor.Request{}, "1.2.3", 1, 60)
 		u.commits[0] = commit
-		assert.Equal(t, breaking, regexp.MustCompile(`│  (\w+ )?BREAKING  `).MatchString(
-			u.press("tab", "enter").text()), "%q", message)
+		details := u.press("tab", "enter").text()
+		assert.Equal(t, breaking, badge.MatchString(details), "%q", message)
 	}
 }
 
