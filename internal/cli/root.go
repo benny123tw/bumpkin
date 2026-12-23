@@ -252,14 +252,15 @@ func (o *rootOptions) printText(cmd *cobra.Command, result *executor.Result) {
 	if o.request.DryRun {
 		fmt.Fprintln(out, "[DRY RUN]")
 	}
+	const yes = "yes"
 	created := "no (dry run)"
 	if result.TagCreated {
-		created = "yes"
+		created = yes
 	}
 	pushed := "no"
 	switch {
 	case result.Pushed:
-		pushed = "yes"
+		pushed = yes
 	case o.request.NoPush:
 		pushed = "no (--no-push)"
 	case o.request.DryRun:
