@@ -5,7 +5,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/charmbracelet/bubbles/spinner"
@@ -87,14 +89,43 @@ type Model struct {
 	commands      []string    // Hooks of phase
 	commandIndex  int
 	hookLines     <-chan hooks.OutputLine
+	hookResult    <-chan error
 	cancel        context.CancelFunc // Of the running hook or push
 	cancelPressed time.Time          // First ctrl+c of the running hook or push
 }
 
 // Run starts the TUI. It ignores the version fields of config.
 func Run(config executor.Request) error {
-	_, err := tea.NewProgram(newModel(config)).Run()
+	return run(context.Background(), config)
+}
+
+func run(ctx context.Context, config executor.Request, options ...tea.ProgramOption) error {
+	// Hooks do not notice that the terminal was closed, so end them.
+	ctx, stop := signal.NotifyContext(ctx, syscall.SIGHUP)
+	defer stop()
+	options = append(options, tea.WithContext(ctx))
+	model, err := tea.NewProgram(newModel(config), options...).Run()
+	if m, ok := model.(Model); ok && m.hookLines != nil {
+		m.cancel()
+		m.waitForHookToEnd()
+	}
 	return err
+}
+
+// waitForHookToEnd waits until a cancelled hook has closed its output, but only briefly. A
+// process that left the group of the hook may keep it open.
+func (m Model) waitForHookToEnd() {
+	timeout := time.After(time.Second)
+	for {
+		select {
+		case _, open := <-m.hookLines:
+			if !open {
+				return
+			}
+		case <-timeout:
+			return
+		}
+	}
 }
 
 func newModel(config executor.Request) Model {
@@ -148,7 +179,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.err, m.state = msg.err, stateError
 	case hookLineMsg:
 		m.hookPane.add(hooks.OutputLine(msg))
-		cmd = waitForLine(m.hookLines)
+		cmd = m.waitForHook()
 	case hookDoneMsg:
 		// A hook that was cancelled still reports its result.
 		if m.state == stateExecutingHooks {
@@ -420,33 +451,39 @@ func (m *Model) finishPhase(phase hooks.Phase) tea.Cmd {
 }
 
 func (m *Model) startHook() tea.Cmd {
+	if m.phase == hooks.PreTag { // Each time, since the previous hook may have made a commit
+		var err error
+		if m.commitHash, err = m.config.Repository.GetHEAD(); err != nil {
+			m.err, m.state = err, stateError
+			return nil
+		}
+	}
 	command := m.commands[m.commandIndex]
 	m.hookPane.header = hookHeader(m.phase, m.commandIndex, len(m.commands), command)
 	m.cancelPressed = time.Time{}
 
 	var ctx context.Context
 	ctx, m.cancel = context.WithCancel(context.Background())
-	lines, done := hooks.Stream(ctx, command, hooks.Context{
+	m.hookLines, m.hookResult = hooks.Stream(ctx, command, hooks.Context{
 		Version:         strings.TrimPrefix(m.tagName, m.config.Prefix),
 		PreviousVersion: m.current.String(),
 		TagName:         m.tagName,
 		Prefix:          m.config.Prefix,
 		Remote:          m.config.Remote,
+		CommitHash:      m.commitHash,
 		DryRun:          m.config.DryRun,
 		Dir:             m.config.HookDir,
 	})
-	m.hookLines = lines
-	return tea.Batch(m.spinner.Tick, waitForLine(lines), func() tea.Msg {
-		return hookDoneMsg{<-done}
-	})
+	return tea.Batch(m.spinner.Tick, m.waitForHook())
 }
 
-func waitForLine(lines <-chan hooks.OutputLine) tea.Cmd {
+// waitForHook returns the next line of the running hook, and its result after the last one.
+func (m Model) waitForHook() tea.Cmd {
 	return func() tea.Msg {
-		if line, ok := <-lines; ok {
+		if line, ok := <-m.hookLines; ok {
 			return hookLineMsg(line)
 		}
-		return nil
+		return hookDoneMsg{<-m.hookResult}
 	}
 }
 
@@ -468,17 +505,19 @@ func (m *Model) finishHook(err error) tea.Cmd {
 }
 
 func (m Model) createTag() tea.Msg {
-	head, err := m.config.Repository.GetHEAD()
-	if err != nil {
-		return errorMsg{fmt.Errorf("failed to get HEAD: %w", err)}
-	}
-	if !m.config.DryRun {
+	repo := m.config.Repository
+	var commit string
+	var err error
+	if m.config.DryRun {
+		commit, err = repo.GetHEAD()
+	} else {
 		message := "Release " + strings.TrimPrefix(m.tagName, m.config.Prefix)
-		if err := m.config.Repository.CreateTag(m.tagName, message); err != nil {
-			return errorMsg{fmt.Errorf("failed to create tag: %w", err)}
-		}
+		commit, err = repo.CreateTag(m.tagName, message)
 	}
-	return tagCreatedMsg{head}
+	if err != nil {
+		return errorMsg{fmt.Errorf("failed to create tag: %w", err)}
+	}
+	return tagCreatedMsg{commit}
 }
 
 func (m *Model) startPush() tea.Cmd {

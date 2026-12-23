@@ -157,6 +157,8 @@ pre-tag → create tag → post-tag → push → post-push
 
 **Note:** `post-push` hooks use fail-open behavior: if a hook fails, subsequent hooks still execute and warnings are reported. This is ideal for notifications where you don't want one failing webhook to block others.
 
+In the interactive UI, pressing ctrl+c twice ends the running hook and everything that it started. Hooks cannot ask for input there: one that reads from the terminal waits until you end it. Use `--yes` with a version flag for such hooks.
+
 ### Hook Environment Variables
 
 Hooks receive these environment variables:
@@ -168,7 +170,7 @@ Hooks receive these environment variables:
 | `BUMPKIN_TAG` | Full tag name (with prefix) |
 | `BUMPKIN_PREFIX` | Tag prefix |
 | `BUMPKIN_REMOTE` | Remote name |
-| `BUMPKIN_COMMIT` | Commit hash being tagged |
+| `BUMPKIN_COMMIT` | Commit hash being tagged. If a `pre-tag` hook commits, the next hooks get the new commit |
 | `BUMPKIN_DRY_RUN` | Always "false", because a dry run skips hooks |
 
 ## Exit Codes

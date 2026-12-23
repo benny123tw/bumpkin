@@ -105,7 +105,8 @@ type OutputLine struct {
 	Stderr bool
 }
 
-// Stream starts a command and returns its output lines and its result.
+// Stream starts a command and returns its output lines and its result. Unlike with Run,
+// a cancellation also stops the processes that the command has started.
 //
 // The result arrives after the last line has been sent, and both channels are then
 // closed. The caller must keep receiving lines: a full channel blocks the hook.
@@ -126,6 +127,8 @@ func stream(cmd *exec.Cmd, lines chan<- OutputLine) error {
 	if cmd == nil {
 		return nil
 	}
+	ended := make(chan struct{})
+	cancelAsGroup(cmd, ended)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return fmt.Errorf("failed to create stdout pipe: %w", err)
@@ -142,6 +145,7 @@ func stream(cmd *exec.Cmd, lines chan<- OutputLine) error {
 	readers.Go(func() { sendLines(stdout, false, lines) })
 	readers.Go(func() { sendLines(stderr, true, lines) })
 	readers.Wait()
+	close(ended)
 
 	if err := cmd.Wait(); err != nil {
 		return fmt.Errorf("hook failed: %w", err)
