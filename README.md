@@ -169,7 +169,7 @@ Hooks receive these environment variables:
 | `BUMPKIN_PREFIX` | Tag prefix |
 | `BUMPKIN_REMOTE` | Remote name |
 | `BUMPKIN_COMMIT` | Commit hash being tagged |
-| `BUMPKIN_DRY_RUN` | "true" if dry run mode |
+| `BUMPKIN_DRY_RUN` | Always "false", because a dry run skips hooks |
 
 ## Exit Codes
 

@@ -426,6 +426,20 @@ func TestCancelledHookHasNoSayAnyMore(t *testing.T) {
 	}
 }
 
+// TestDryRunChangesNothing runs a release with hooks in every phase.
+func TestDryRunChangesNothing(t *testing.T) {
+	repo := gittest.New(t, "a")
+	remote, file := repo.AddRemote(remoteName), repo.Dir+".log"
+	hook := []string{"touch " + file}
+	u := release(t, repo, executor.Request{
+		DryRun: true, PreTagHooks: hook, PostTagHooks: hook, PostPushHooks: hook,
+	})
+	assert.Equal(t, stateDone, u.state)
+	assert.NoFileExists(t, file)
+	assert.Empty(t, repo.Git("tag"))
+	assert.Empty(t, remote.Git("tag"))
+}
+
 // TestFinishedHooksAreReleased covers 1342797: the context of a hook does not outlive it.
 func TestFinishedHooksAreReleased(t *testing.T) {
 	u := newUI(

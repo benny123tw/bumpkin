@@ -101,6 +101,9 @@ func newModel(config executor.Request) Model {
 	input.Placeholder = "e.g., 2.0.0"
 	input.CharLimit = 50
 	input.Width = 30
+	if config.DryRun {
+		config.NoHooks = true
+	}
 	return Model{
 		config: config,
 		spinner: spinner.New(

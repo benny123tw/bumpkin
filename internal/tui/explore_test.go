@@ -236,16 +236,17 @@ func explore(
 }
 
 func startNode(repo *git.Repository, config executor.Request, n int) node {
-	config.Repository, config.Prefix, config.Remote, config.DryRun = repo, "v", remoteName, true
+	config.Repository, config.Prefix, config.Remote = repo, "v", remoteName
 	start := node{model: newModel(config)}
+	start.model.config.DryRun = true // Set this late, since a dry run would skip the hooks
 	start = start.send("", repoLoadedMsg{version.Version{Major: 1}, commits(n), true})
 	return start.send("", tea.WindowSizeMsg{Width: 80, Height: 60})
 }
 
 // TestEveryReachableState checks the invariants on every reachable state of small releases.
 // The UI has three parts that share no state, so each is explored on its own: the commit
-// list, the choice of a version, and the release. The hooks are blank and the release is a
-// dry run, so that every step ends at once. The clock of the synctest bubble stands still,
+// list, the choice of a version, and the release. The hooks are blank and nothing is really
+// tagged or pushed, so that every step ends at once. The clock of the synctest bubble stands still,
 // which makes the ctrl+c timeout deterministic.
 func TestEveryReachableState(t *testing.T) {
 	repo, err := git.Open(gittest.New(t, "a").Dir)

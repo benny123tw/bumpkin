@@ -90,14 +90,9 @@ func TestCounterexample_CommitIsMissingFromHooks(t *testing.T) {
 	assert.Equal(t, "[]", string(content))
 }
 
-func TestCounterexample_DryRunRunsHooks(t *testing.T) {
+func TestCounterexample_DryRunClaimsThatItTagged(t *testing.T) {
 	repo := gittest.New(t, "a")
-	u := release(
-		t,
-		repo,
-		executor.Request{DryRun: true, PreTagHooks: []string{"touch " + repo.Dir + ".log"}},
-	)
-	assert.FileExists(t, repo.Dir+".log", "the CLI skips hooks on a dry run")
+	u := release(t, repo, executor.Request{DryRun: true})
 	assert.Contains(t, u.text(), "Created tag: v0.0.1")
 	assert.Empty(t, repo.Git("tag"))
 }
