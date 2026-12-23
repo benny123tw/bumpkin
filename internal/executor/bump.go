@@ -102,6 +102,10 @@ func Execute(ctx context.Context, req Request) (*Result, error) {
 	}
 	result.TagCreated = true
 
+	if err := hooks.Run(ctx, req.PostTagHooks, hookCtx); err != nil {
+		return result, fmt.Errorf("post-tag hook failed (tag already created): %w", err)
+	}
+
 	if !req.NoPush {
 		hasRemote, err := req.Repository.HasRemote(req.Remote)
 		if err != nil {
@@ -115,9 +119,6 @@ func Execute(ctx context.Context, req Request) (*Result, error) {
 		}
 	}
 
-	if err := hooks.Run(ctx, req.PostTagHooks, hookCtx); err != nil {
-		return result, fmt.Errorf("post-tag hook failed (tag already created): %w", err)
-	}
 	if result.Pushed {
 		result.PostPushWarnings = hooks.RunFailOpen(ctx, req.PostPushHooks, hookCtx)
 	}

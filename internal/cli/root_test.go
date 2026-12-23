@@ -239,7 +239,7 @@ func TestOutput(t *testing.T) {
 			err: "bump failed: failed to push tag: failed to push tag: exit status 128: ",
 		},
 		{
-			name: "post-tag fails", config: "hooks: {post-tag: ['exit 3']}", created: true, pushed: true,
+			name: "post-tag fails", config: "hooks: {post-tag: ['exit 3']}", created: true,
 			err: "bump failed: post-tag hook failed (tag already created): " + warning,
 		},
 	} {

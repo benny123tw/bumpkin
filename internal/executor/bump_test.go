@@ -39,8 +39,7 @@ type outcome struct {
 	Err        string
 }
 
-// specify is the documented behaviour, written without looking at Execute, except that
-// the push comes before the post-tag hooks. The README has them the other way round.
+// specify is the behaviour that the README documents, written without looking at Execute.
 func specify(s scenario) (o outcome) {
 	if s.dryRun {
 		return o
@@ -59,16 +58,16 @@ func specify(s scenario) (o outcome) {
 		return o
 	}
 	o.TagCreated = true
-	if !s.noPush && s.remote == "broken" {
-		o.Err = "failed to push tag"
-		return o
-	}
-	o.Pushed = !s.noPush && s.remote == "ok"
 	trace("post", s.post)
 	if s.post == fail {
 		o.Err = "post-tag hook failed (tag already created)"
 		return o
 	}
+	if !s.noPush && s.remote == "broken" {
+		o.Err = "failed to push tag"
+		return o
+	}
+	o.Pushed = !s.noPush && s.remote == "ok"
 	if o.Pushed {
 		trace("push", s.push)
 		if s.push == fail {
