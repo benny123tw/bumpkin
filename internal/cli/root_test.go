@@ -147,8 +147,13 @@ func TestSubdirectoriesUseTheSameConfig(t *testing.T) {
 		require.ErrorContains(t, err, "pre-tag hook failed")
 		assert.Equal(t, "rel- "+repo.Dir+"\n"+repo.Dir+"\n", stdout)
 	}
+	// A config file that is named may be outside the repository, so its hooks stay here.
+	stdout, _, err := bumpkin(t, "--patch", "--yes", "--config", "../../.bumpkin.yaml")
+	require.ErrorContains(t, err, "pre-tag hook failed")
+	assert.Contains(t, stdout, repo.Dir+"/a/b\n")
+
 	repo.Write("a/b/.bumpkin.yml", "prefix: b-")
-	stdout, _, err := bumpkin(t, "--patch", "--dry-run")
+	stdout, _, err = bumpkin(t, "--patch", "--dry-run")
 	require.NoError(t, err)
 	assert.Contains(t, stdout, "Tag: b-0.0.1\n")
 }

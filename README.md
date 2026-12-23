@@ -115,7 +115,7 @@ bumpkin --patch --yes --remote upstream
 
 ## Configuration
 
-Create `.bumpkin.yaml` in your repository root. It also applies when you run `bumpkin` in a subdirectory, unless a config file is nearer. Hooks run in the directory of the config file.
+Create `.bumpkin.yaml` in your repository root. It also applies when you run `bumpkin` in a subdirectory, unless a config file is nearer. Hooks run in the directory of that file. With `--config`, they run in the current directory.
 
 ```yaml
 # Tag prefix (default: "v")
