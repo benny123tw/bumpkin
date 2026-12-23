@@ -93,7 +93,11 @@ func TestLatestTagIsTheHighest(t *testing.T) {
 			var want version.Version
 			found := false
 			for _, name := range repo.Lines("tag", "--list", prefix+"*") {
-				v, err := version.Parse(name)
+				number := strings.TrimPrefix(name, prefix)
+				v, err := version.Parse(number)
+				if prefix != "" && strings.HasPrefix(number, "v") {
+					continue
+				}
 				if err == nil && (!found || want.LessThan(v)) {
 					want, found = v, true
 				}
@@ -104,6 +108,33 @@ func TestLatestTagIsTheHighest(t *testing.T) {
 			assert.Equal(t, found, tag != nil)
 		}
 	})
+}
+
+// TestAnyPrefixWorks tags random versions with several prefixes, of which some start with
+// others, and checks that each prefix has its own latest version.
+func TestAnyPrefixWorks(t *testing.T) {
+	r := rand.New(rand.NewPCG(1, 2)) //nolint:gosec // Reproducible test data
+	prefixes := []string{"v", "ver", "version-", "release-", "release-v", "api/", "api/v", "1x"}
+	for range 4 {
+		repo := gittest.New(t, "a")
+		want := map[string]version.Version{}
+		for range 10 {
+			prefix := prefixes[r.IntN(len(prefixes))]
+			v := version.Version{Major: r.Uint64N(20), Minor: r.Uint64N(20), Patch: r.Uint64N(20)}
+			repo.Git("tag", "-f", prefix+v.String())
+			if want[prefix].LessThan(v) {
+				want[prefix] = v
+			}
+		}
+		for _, prefix := range prefixes {
+			got, tag, err := mustOpen(t, repo.Dir).LatestVersion(prefix)
+			require.NoError(t, err)
+			assert.Equal(t, want[prefix], got, prefix)
+			if tag != nil {
+				assert.Equal(t, prefix+got.String(), tag.Name)
+			}
+		}
+	}
 }
 
 func TestCommitsSinceMatchesGitOnLinearHistory(t *testing.T) {
@@ -351,16 +382,6 @@ func TestHasRemote(t *testing.T) {
 }
 
 // The tests below document invariants that do not hold. Each passes while the bug exists.
-
-func TestCounterexample_OnlyThePrefixVWorks(t *testing.T) {
-	repo := gittest.New(t, "a")
-	for _, prefix := range []string{"ver", "release-", "api/v"} {
-		repo.Git("tag", prefix+"1.2.3")
-		tag, err := mustOpen(t, repo.Dir).LatestTag(prefix)
-		require.NoError(t, err)
-		assert.Nil(t, tag, prefix)
-	}
-}
 
 func TestCounterexample_CancelledPushWaitsForGitsChildren(t *testing.T) {
 	t.Parallel()

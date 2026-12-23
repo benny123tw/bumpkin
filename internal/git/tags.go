@@ -13,7 +13,7 @@ import (
 	"github.com/benny123tw/bumpkin/internal/version"
 )
 
-// Tag is a tag whose name parses as a semantic version.
+// Tag is a tag whose name is a prefix and a semantic version.
 type Tag struct {
 	Name    string
 	Version version.Version
@@ -30,10 +30,11 @@ func (r *Repository) LatestTag(prefix string) (*Tag, error) {
 	var latest *Tag
 	err = refs.ForEach(func(ref *plumbing.Reference) error {
 		name := ref.Name().Short()
-		if !strings.HasPrefix(name, prefix) {
-			return nil
+		number, ok := strings.CutPrefix(name, prefix)
+		if !ok || (prefix != "" && strings.HasPrefix(number, "v")) {
+			return nil // For example release-v1.2.3, whose prefix is release-v and not release-
 		}
-		v, err := version.Parse(name)
+		v, err := version.Parse(number)
 		if err == nil && (latest == nil || latest.Version.LessThan(v)) {
 			latest = &Tag{Name: name, Version: v}
 		}
