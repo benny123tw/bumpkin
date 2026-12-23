@@ -3,6 +3,7 @@ package git
 import (
 	"context"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"path/filepath"
 	"slices"
@@ -130,6 +131,101 @@ func TestCommitsSinceNothingIsTheWholeHistory(t *testing.T) {
 	})
 }
 
+// ancestors returns a commit and all that it contains.
+func ancestors(commits []gittest.Commit, i int) map[int]bool {
+	all := map[int]bool{i: true}
+	for _, parent := range commits[i].Parents {
+		maps.Copy(all, ancestors(commits, parent))
+	}
+	return all
+}
+
+// TestCommitsSinceAnyTag tags every commit of random histories, in and outside of HEAD, and
+// compares the result with the definition: what HEAD contains and the tag does not.
+// Histories take from a day to two months, and clocks are up to a day off.
+func TestCommitsSinceAnyTag(t *testing.T) {
+	const day = 24 * 60 * 60
+	for seed := range uint64(40) {
+		t.Run(fmt.Sprint(seed), func(t *testing.T) {
+			t.Parallel()
+			r := rand.New(rand.NewPCG(seed, 0)) //nolint:gosec // Reproducible test data
+			step, skew := []int{0, day / 10, 2 * day}[r.IntN(3)], []int{1, day}[r.IntN(2)]
+			commits := make([]gittest.Commit, 2+r.IntN(30))
+			for i := range commits {
+				c := gittest.Commit{
+					Message: fmt.Sprint(i),
+					Time:    i*step - r.IntN(skew),
+					Tag:     fmt.Sprint("t", i),
+				}
+				if i > 0 && r.IntN(20) > 0 { // Else another root
+					c.Parents = []int{max(i-1-r.IntN(4), 0)}
+					if other := r.IntN(i); r.IntN(3) == 0 && other != c.Parents[0] {
+						c.Parents = append(c.Parents, other)
+					}
+				}
+				commits[i] = c
+			}
+			repo := gittest.New(t)
+			repo.Import(commits)
+			args := []string{"rev-parse"}
+			for _, c := range commits {
+				args = append(args, c.Tag)
+			}
+			hash := repo.Lines(args...)
+
+			opened, head := mustOpen(t, repo.Dir), len(commits)-1
+			for i, c := range commits {
+				want, released := []string{}, ancestors(commits, i)
+				for _, j := range slices.Backward(slices.Sorted(maps.Keys(ancestors(commits, head)))) {
+					if !released[j] {
+						want = append(want, hash[j])
+					}
+				}
+				got := hashes(t, opened, &Tag{Name: c.Tag})
+				if step > skew {
+					assert.Equal(t, want, got, "newest first")
+				} else {
+					assert.ElementsMatch(t, want, got)
+				}
+			}
+		})
+	}
+}
+
+// TestCommitsSinceUnusualTags covers a tag of a tag, and one that is not of a commit.
+func TestCommitsSinceUnusualTags(t *testing.T) {
+	repo := gittest.New(t, "a", "b")
+	repo.Git("tag", "-a", "-m", "x", "inner", "HEAD~1")
+	repo.Git("tag", "-a", "-m", "x", "nested", "inner")
+	repo.Git("tag", "tree", "HEAD^{tree}")
+	r := mustOpen(t, repo.Dir)
+	assert.Equal(t, repo.Lines("rev-parse", "HEAD"), hashes(t, r, &Tag{Name: "nested"}))
+	assert.Equal(t, repo.Lines("rev-list", "HEAD"), hashes(t, r, &Tag{Name: "tree"}))
+}
+
+// TestCommitsSinceInAShallowClone checks that missing history is no error, since CI often
+// clones only the last commits.
+func TestCommitsSinceInAShallowClone(t *testing.T) {
+	origin := gittest.New(t, "a", "b", "c", "d", "e")
+	origin.Git("tag", "v1.0.0", "HEAD~2")
+	for depth := 1; depth <= 5; depth++ {
+		dir := filepath.Join(gittest.TempDir(t), "clone")
+		origin.Git("clone", "-q", "--depth", fmt.Sprint(depth), "file://"+origin.Dir, dir)
+		r := mustOpen(t, dir)
+		assert.Equal(
+			t,
+			origin.Lines("rev-list", "-n", fmt.Sprint(depth), "HEAD"),
+			hashes(t, r, nil),
+		)
+		tag, err := r.LatestTag("v")
+		require.NoError(t, err)
+		require.Equal(t, depth > 2, tag != nil)
+		if tag != nil {
+			assert.Equal(t, origin.Lines("rev-list", "v1.0.0..HEAD"), hashes(t, r, tag))
+		}
+	}
+}
+
 func TestCommitFields(t *testing.T) {
 	repo := gittest.New(t, "\n feat: a \n\nbody\n\n")
 	commits, err := mustOpen(t, repo.Dir).CommitsSince(nil)
@@ -255,42 +351,6 @@ func TestHasRemote(t *testing.T) {
 }
 
 // The tests below document invariants that do not hold. Each passes while the bug exists.
-
-func TestCounterexample_CommitsMergedAfterTheTagAreMissed(t *testing.T) {
-	repo := gittest.New(t)
-	repo.Import([]gittest.Commit{
-		{Message: "init", Time: 1},
-		{Message: "feat!: on a branch", Time: 2, Parents: []int{0}},
-		{Message: "fix: released", Time: 3, Parents: []int{0}, Tag: "v1.0.0"},
-		{Message: "Merge branch", Time: 4, Parents: []int{2, 1}},
-	})
-	assert.Len(t, repo.Lines("rev-list", "v1.0.0..HEAD"), 2)
-	assert.Equal(
-		t,
-		repo.Lines("rev-parse", "HEAD"),
-		hashes(t, mustOpen(t, repo.Dir), &Tag{Name: "v1.0.0"}),
-		"the breaking change is left out, so --conventional recommends a patch",
-	)
-}
-
-func TestCounterexample_TagOutsideTheHistoryReturnsEverything(t *testing.T) {
-	repo := gittest.New(t)
-	repo.Import([]gittest.Commit{
-		{Message: "feat: released", Time: 1},
-		{Message: "hotfix", Time: 2, Parents: []int{0}, Tag: "v1.0.1"},
-		{Message: "fix: next", Time: 3, Parents: []int{0}},
-	})
-	assert.Len(t, repo.Lines("rev-list", "v1.0.1..HEAD"), 1)
-	assert.Len(t, hashes(t, mustOpen(t, repo.Dir), &Tag{Name: "v1.0.1"}), 2)
-}
-
-func TestCounterexample_TagOfATagReturnsEverything(t *testing.T) {
-	repo := gittest.New(t, "a", "b")
-	repo.Git("tag", "-a", "-m", "x", "inner", "HEAD~1")
-	repo.Git("tag", "-a", "-m", "x", "v1.0.0", "inner")
-	assert.Len(t, repo.Lines("rev-list", "v1.0.0..HEAD"), 1)
-	assert.Len(t, hashes(t, mustOpen(t, repo.Dir), &Tag{Name: "v1.0.0"}), 2)
-}
 
 func TestCounterexample_OnlyThePrefixVWorks(t *testing.T) {
 	repo := gittest.New(t, "a")
