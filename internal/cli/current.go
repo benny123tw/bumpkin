@@ -4,8 +4,6 @@ import (
 	"fmt"
 
 	"github.com/spf13/cobra"
-
-	"github.com/benny123tw/bumpkin/internal/git"
 )
 
 func newCurrentCommand() *cobra.Command {
@@ -18,9 +16,9 @@ func newCurrentCommand() *cobra.Command {
 This command is useful for scripting and CI/CD pipelines where you need
 to quickly check the current version without launching the interactive UI.`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			repo, err := git.Open(".")
+			repo, err := openRepository()
 			if err != nil {
-				return &ExitError{Code: ExitNotGitRepo, Message: "not a git repository"}
+				return err
 			}
 			if !cmd.Flags().Changed("prefix") {
 				cfg, err := nearestConfig(cmd)

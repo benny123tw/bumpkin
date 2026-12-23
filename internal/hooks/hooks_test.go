@@ -163,6 +163,14 @@ func TestFailures(t *testing.T) {
 	}
 }
 
+// TestHooksThatCannotStart checks that both ways to run a hook report it as failed.
+func TestHooksThatCannotStart(t *testing.T) {
+	nowhere := Context{Dir: filepath.Join(t.TempDir(), "gone")}
+	_, _, err := collect(t, "true", nowhere)
+	require.ErrorIs(t, err, ErrFailed)
+	require.ErrorIs(t, Run(t.Context(), []string{"true"}, nowhere), ErrFailed)
+}
+
 // TestCancellation covers 7c44f78, 659f2cd and 1342797.
 func TestCancellation(t *testing.T) {
 	cancelled, cancel := context.WithCancel(t.Context())

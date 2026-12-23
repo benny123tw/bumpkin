@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"syscall"
 
 	"github.com/charmbracelet/fang"
@@ -53,8 +54,12 @@ Run without flags for interactive mode, or use flags for automation.`,
 		},
 	}
 
-	cmd.SetFlagErrorFunc(func(_ *cobra.Command, err error) error {
-		return &ExitError{Code: ExitInvalidArgs, Message: err.Error()}
+	cmd.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error {
+		// The flags after the wrong one are not parsed.
+		if cmd.Flags().Lookup("json") != nil && slices.Contains(os.Args, "--json") {
+			opts.json = true
+		}
+		return opts.fail(cmd, ExitInvalidArgs, err.Error(), nil)
 	})
 
 	flags := cmd.Flags()
@@ -130,9 +135,9 @@ func (o *rootOptions) run(cmd *cobra.Command) error {
 		bumpFlags++
 	}
 
-	req.Repository, err = git.Open(".")
+	req.Repository, err = openRepository()
 	if err != nil {
-		return o.fail(cmd, ExitNotGitRepo, "not a git repository", err)
+		return o.fail(cmd, exitCode(err), err.Error(), nil)
 	}
 	switch {
 	case bumpFlags == 0 && o.json:
@@ -163,6 +168,16 @@ func (o *rootOptions) run(cmd *cobra.Command) error {
 	}
 	o.printText(cmd, result)
 	return nil
+}
+
+// openRepository opens the repository of the working directory. Only if there is none, the
+// exit code says so. A broken one is another error.
+func openRepository() (*git.Repository, error) {
+	repo, err := git.Open(".")
+	if errors.Is(err, git.ErrNotRepository) {
+		return nil, &ExitError{Code: ExitNotGitRepo, Message: err.Error()}
+	}
+	return repo, err
 }
 
 // loadConfig loads the file named by --config, or else the nearest one in the

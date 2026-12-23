@@ -345,8 +345,17 @@ func TestOutsideARepository(t *testing.T) {
 	require.ErrorContains(t, err, "not a git repository")
 	assert.Equal(t, ExitNotGitRepo, exitCode(fmt.Errorf("wrapped: %w", err)))
 	_, _, err = bumpkin(t, "current")
-	require.EqualError(t, err, "not a git repository")
+	require.ErrorContains(t, err, "not a git repository")
 	assert.Equal(t, ExitNotGitRepo, exitCode(err))
+
+	// A script that skips other directories must not skip a broken repository.
+	repo := setup(t)
+	repo.Write(".git/config", "[core")
+	for _, arg := range []string{"--patch", "current"} {
+		_, _, err = bumpkin(t, arg)
+		require.ErrorContains(t, err, "failed to open repository: ")
+		assert.Equal(t, ExitGeneralError, exitCode(err))
+	}
 }
 
 // TestCurrent checks that current reads the same config as a release, also in subdirectories.
@@ -461,6 +470,9 @@ func TestExecute(t *testing.T) {
 		stderr string
 	}{
 		"--patch --dry-run": {0, ""},
+		"--nope --json":     {ExitInvalidArgs, "Error: unknown flag: --nope\n"},
+		"--json --prefix":   {ExitInvalidArgs, "Error: flag needs an argument: --prefix\n"},
+		"current --json":    {ExitInvalidArgs, "Error: unknown flag: --json\n"},
 		"--patch --yes":     {ExitHookFailed, "Error: " + failed + "\n"},
 		"--patch --major":   {ExitInvalidArgs, "Error: only one bump type flag can be specified\n"},
 		"current --nope":    {ExitInvalidArgs, "Error: unknown flag: --nope\n"},
@@ -470,7 +482,9 @@ func TestExecute(t *testing.T) {
 		cmd.Env = append(os.Environ(), runMain+"=1")
 		var stderr strings.Builder
 		cmd.Stderr = &stderr
-		_ = cmd.Run()
+		stdout, _ := cmd.Output()
+		isJSON := strings.Contains(args, "--json") && !strings.HasPrefix(args, "current")
+		assert.Equal(t, isJSON, json.Valid(stdout), "%s: %s", args, stdout)
 		assert.Equal(t, want.code, cmd.ProcessState.ExitCode(), args)
 		assert.Equal(t, want.stderr, stderr.String(), args)
 	}

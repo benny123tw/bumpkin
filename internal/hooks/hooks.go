@@ -27,7 +27,7 @@ const (
 	PostPush Phase = "post-push" // Fail-open: a failure is only a warning
 )
 
-// ErrFailed is in the chain of every error of a hook that ran and failed.
+// ErrFailed is in the chain of the error of a hook that failed or could not be started.
 var ErrFailed = errors.New("hook failed")
 
 // Context is the release information that hooks receive as environment variables, and how
@@ -161,7 +161,7 @@ func stream(cmd *exec.Cmd, lines chan<- OutputLine) error {
 		return err
 	}
 	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("failed to start hook: %w", err)
+		return fmt.Errorf("%w: %w", ErrFailed, err)
 	}
 
 	var readers sync.WaitGroup
