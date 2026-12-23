@@ -141,7 +141,7 @@ func (n node) next() (all []node) {
 	for _, key := range []string{
 		"up", "down", "enter", "tab", "esc", "y", "n", "g", "G", "q", "ctrl+c", "1", "backspace",
 	} {
-		if len(key) == 1 && key != "q" && n.model.customInput.Value() != "" {
+		if len(key) == 1 && n.model.state == stateCustomInput && n.model.customInput.Value() != "" {
 			continue // One character of input is enough
 		}
 		all = append(all, n.send(key, press(key)))
@@ -266,12 +266,8 @@ func TestEveryReachableState(t *testing.T) {
 		path    string // To the first state
 		within  func(Model) bool
 		steps   string
-		broken  map[string]string // The known counterexamples
 	}{
-		"list": {
-			commits: 9, path: "tab", within: list,
-			broken: map[string]string{"the selected commit is visible": "tab down small"},
-		},
+		"list":   {commits: 9, path: "tab", within: list},
 		"choice": {commits: 1, within: choice, steps: "tag "},
 		"release": {
 			commits: 1, path: "enter y", within: release,
@@ -298,10 +294,7 @@ func TestEveryReachableState(t *testing.T) {
 				}
 				states, broken := explore(start, c.steps, c.within)
 				t.Logf("%d states", states)
-				if c.broken == nil {
-					c.broken = map[string]string{}
-				}
-				assert.Equal(t, c.broken, broken)
+				assert.Empty(t, broken)
 			})
 		})
 	}

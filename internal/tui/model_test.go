@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -20,6 +21,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/benny123tw/bumpkin/internal/conventional"
 	"github.com/benny123tw/bumpkin/internal/executor"
 	"github.com/benny123tw/bumpkin/internal/git"
 	"github.com/benny123tw/bumpkin/internal/gittest"
@@ -85,6 +87,8 @@ func TestScreens(t *testing.T) {
 	pushed := done
 	pushed.send(tagPushedMsg{})
 	pushed.warnings = []string{"hook 'x' failed: no"}
+	dryDone := dry().press("enter", "y")
+	dryDone.send(tagCreatedMsg{strings.Repeat("abcd", 10)}, tagPushedMsg{})
 	failed := *tagging
 	failed.send(errorMsg{errors.New("failed to push tag: no")})
 	detail := ready()
@@ -118,6 +122,7 @@ func TestScreens(t *testing.T) {
 		{"pushing", &done},
 		{"cancelling push", &pushing},
 		{"done", &pushed},
+		{"done dry run", dryDone},
 		{"failed", &failed},
 	} {
 		fmt.Fprintf(&sb, "=== %s\n", screen.name)
@@ -177,9 +182,6 @@ func TestVersionOptions(t *testing.T) {
 // TestTyping covers 4863854: every printable character reaches the version input.
 func TestTyping(t *testing.T) {
 	for r := ' ' + 1; r < 127; r++ {
-		if r == 'q' {
-			continue // See TestCounterexample_TypingQQuits
-		}
 		u := newUI(
 			executor.Request{},
 			"1.2.3",
@@ -188,6 +190,107 @@ func TestTyping(t *testing.T) {
 		).press("up", "up", "down", "down", "down", "down", "down", "enter")
 		require.Equal(t, stateCustomInput, u.state)
 		assert.Equal(t, string(r), u.press(string(r)).customInput.Value())
+	}
+}
+
+// TestCustomVersion checks that the UI and the CLI make the same tag of the same input.
+func TestCustomVersion(t *testing.T) {
+	repo := anyRepo(t)
+	for _, prefix := range []string{"v", "rel-", "x"} {
+		for _, input := range []string{
+			"2", "v2", "2.1", "2.0.0", "v2.0.0", "1.0.0-qa.1", "3.0.0-rc.1+build", "rel-2.0.0", "xyz", "1.2.3.4",
+		} {
+			u := newUI(executor.Request{}, "1.2.3", 1, 30)
+			u.config.Prefix = prefix
+			u.press("up", "down", "down", "down", "down", "enter").
+				press(strings.Split(input, "")...)
+			require.Equal(t, input, u.customInput.Value())
+			u.press("enter")
+			result, err := executor.Execute(t.Context(), executor.Request{
+				Repository:    repo,
+				BumpType:      version.BumpCustom,
+				CustomVersion: input,
+				Prefix:        prefix,
+				DryRun:        true,
+			})
+			if err != nil {
+				assert.Contains(t, u.text(), "invalid version: "+input)
+				for _, key := range []string{"1", "backspace"} {
+					again := *u
+					assert.NotContains(t, again.press(key).text(), "invalid version")
+				}
+				assert.NotContains(t, u.press("esc", "enter").text(), "invalid version")
+				continue
+			}
+			assert.Equal(t, stateConfirm, u.state)
+			assert.Equal(t, result.TagName, u.tagName)
+		}
+	}
+}
+
+// TestBreakingCommitsAreMarked checks that the commits that lead to a major version stand out.
+func TestBreakingCommitsAreMarked(t *testing.T) {
+	lipgloss.SetColorProfile(termenv.ANSI256) // Escape codes must not move the text
+	defer lipgloss.SetColorProfile(termenv.Ascii)
+	badge := regexp.MustCompile(`│  (\w+ )?BREAKING  `)
+	for message, want := range map[string]string{
+		"feat: x": "feat : x", "feat(api): x": "feat : x", "fix: x\n\nbody": "fix : x", "x": "x",
+		"feat!: x": "feat! : x", "feat(api)!: x": "feat! : x", "wat!: x": "wat : x",
+		"fix: x\n\nBREAKING CHANGE: y": "fix! : x", "x\n\nBREAKING-CHANGE: y": "! : x",
+		"feat!(api): x": "feat!(api): x", "docs: BREAKING CHANGE: x": "docs : BREAKING CHANGE: x",
+	} {
+		subject, _, _ := strings.Cut(message, "\n")
+		commit := &git.Commit{Subject: subject, Message: message}
+		breaking := conventional.RecommendBump([]string{message}) == version.BumpMajor
+		line := ansi.Strip(commitLine(commit, false))
+		assert.Contains(t, line, "  "+want, message)
+		assert.Equal(t, breaking, strings.Contains(line, "! : "), "%q: %s", message, line)
+		u := newUI(executor.Request{}, "1.2.3", 1, 60)
+		u.commits[0] = commit
+		details := u.press("tab", "enter").text()
+		assert.Equal(t, breaking, badge.MatchString(details), "%q", message)
+	}
+}
+
+// TestHookPaneScrolling adds, scrolls and resizes at random. The pane follows the output at
+// its end, and otherwise keeps the first visible line, unless that line had to go.
+func TestHookPaneScrolling(t *testing.T) {
+	r := rand.New(rand.NewPCG(1, 2)) //nolint:gosec // Reproducible test data
+	for _, start := range []int{0, maxHookLines - 5} {
+		p := newHookPane(40, 12)
+		n := 0
+		add := func() {
+			p.add(hooks.OutputLine{Text: strconv.Itoa(n)})
+			n++
+		}
+		for range start {
+			add()
+		}
+		for range 3000 {
+			end := func() bool { return p.offset == max(len(p.lines)-p.height, 0) }
+			wasAtEnd, first := end(), ""
+			if len(p.lines) > 0 {
+				first = p.lines[p.offset].Text
+			}
+			switch action := r.IntN(8); action {
+			case 0, 1, 2:
+				add()
+				if wasAtEnd {
+					require.True(t, end())
+				} else {
+					oldest := p.lines[0].Text
+					require.Contains(t, []string{first, oldest}, p.lines[p.offset].Text)
+					require.True(t, p.lines[p.offset].Text == first || p.offset == 0)
+				}
+			case 3:
+				p.resize(40, 5+r.IntN(20))
+				require.True(t, !wasAtEnd || end())
+			default:
+				p.scroll([]string{"up", "down", "ctrl+u", "ctrl+d"}[action-4])
+			}
+			require.GreaterOrEqual(t, p.offset, 0)
+			require.LessOrEqual(t, p.offset, max(len(p.lines)-p.height, 0))
+		}
 	}
 }
 
@@ -538,6 +641,9 @@ func TestDryRunChangesNothing(t *testing.T) {
 		DryRun: true, PreTagHooks: hook, PostTagHooks: hook, PostPushHooks: hook,
 	})
 	assert.Equal(t, stateDone, u.state)
+	assert.Contains(t, u.text(), "nothing was changed")
+	assert.NotContains(t, u.text(), "Created")
+	assert.NotContains(t, u.text(), "Pushed")
 	assert.NoFileExists(t, file)
 	assert.Empty(t, repo.Git("tag"))
 	assert.Empty(t, remote.Git("tag"))
