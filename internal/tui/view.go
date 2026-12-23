@@ -36,6 +36,9 @@ func (m Model) View() string {
 		body, help = m.confirmView(), "↑/↓: select • enter: confirm • y/n: yes/no • esc: back"
 	case stateExecuting:
 		body, help = m.spinner.View()+" Creating tag...", "please wait..."
+	case statePushing:
+		body = strings.TrimSuffix(m.spinner.View()+" Pushing tag...\n"+m.cancelHint(), "\n")
+		help = "please wait..."
 	case stateExecutingHooks:
 		body, help = m.hooksView(), "↑/↓/j/k: scroll output • running hooks..."
 	case stateDone:
@@ -216,13 +219,17 @@ func (m Model) confirmView() string {
 func (m Model) hooksView() string {
 	view := m.spinner.View() + " " +
 		subtitleStyle.Render("Running "+string(m.phase)+" hooks") + "\n"
-	if m.cancelArmed() {
-		view += warningStyle.Render("  Press ctrl+c again to cancel") + "\n"
-	}
-	return view + "\n" + m.hookPane.view()
+	return view + m.cancelHint() + "\n" + m.hookPane.view()
 }
 
-// cancelArmed reports whether another ctrl+c cancels the running hook.
+func (m Model) cancelHint() string {
+	if !m.cancelArmed() {
+		return ""
+	}
+	return warningStyle.Render("  Press ctrl+c again to cancel") + "\n"
+}
+
+// cancelArmed reports whether another ctrl+c cancels the running hook or push.
 func (m Model) cancelArmed() bool { return time.Since(m.cancelPressed) < 3*time.Second }
 
 func (m Model) doneView() string {

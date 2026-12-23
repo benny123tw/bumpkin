@@ -122,6 +122,7 @@ func press(key string) tea.KeyMsg {
 		"down":      tea.KeyDown,
 		"enter":     tea.KeyEnter,
 		"tab":       tea.KeyTab,
+		"shift+tab": tea.KeyShiftTab,
 		"esc":       tea.KeyEsc,
 		"ctrl+c":    tea.KeyCtrlC,
 		"ctrl+u":    tea.KeyCtrlU,
@@ -186,7 +187,7 @@ func violation(from, to node, steps string) string {
 		return "selections are in range"
 	case m.commitsPane.offset < 0 || m.commitsPane.offset >= len(m.commits):
 		return "the commit list is never scrolled past its end"
-	case to.quit && !from.quit && (from.model.state == stateExecuting || from.model.state == stateExecutingHooks):
+	case to.quit && !from.quit && from.model.state >= stateExecuting && !ended:
 		return "nothing quits a running release"
 	case ended && to.steps != from.steps:
 		return "nothing runs after an error or a cancellation"

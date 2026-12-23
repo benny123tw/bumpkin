@@ -9,7 +9,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
@@ -419,19 +418,32 @@ func TestHasRemote(t *testing.T) {
 	}
 }
 
-// The tests below document invariants that do not hold. Each passes while the bug exists.
+// TestPushSucceedsWithBackgroundProcess checks that a push counts as done when git is, even
+// if it left a process behind that keeps the output open.
+func TestPushSucceedsWithBackgroundProcess(t *testing.T) {
+	t.Parallel()
+	repo := gittest.New(t, "a")
+	remote := repo.AddRemote("origin")
+	repo.Git("tag", "v1.0.0")
+	repo.Write(".git/hooks/pre-push", "#!/bin/sh\nsleep 20 &\n")
+	start := time.Now()
+	require.NoError(t, mustOpen(t, repo.Dir).PushTag(t.Context(), "v1.0.0", "origin"))
+	assert.Less(t, time.Since(start), 10*time.Second)
+	assert.Equal(t, "v1.0.0", remote.Git("tag"))
+}
 
-func TestCounterexample_CancelledPushWaitsForGitsChildren(t *testing.T) {
+// TestCancelledPushEnds checks that children of git which go on, like a hook or ssh, do not
+// hold up the cancellation.
+func TestCancelledPushEnds(t *testing.T) {
 	t.Parallel()
 	repo := gittest.New(t, "a")
 	repo.AddRemote("origin")
 	repo.Git("tag", "v1.0.0")
-	repo.Write(".git/hooks/pre-push", "#!/bin/sh\nsleep 1\n")
+	repo.Write(".git/hooks/pre-push", "#!/bin/sh\nexec sleep 20\n")
 	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
 	defer cancel()
 	start := time.Now()
 	err := mustOpen(t, repo.Dir).PushTag(ctx, "v1.0.0", "origin")
-	require.Error(t, err)
-	assert.Greater(t, time.Since(start), 900*time.Millisecond)
-	assert.False(t, slices.Contains(strings.Fields(err.Error()), "deadline"))
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Less(t, time.Since(start), 10*time.Second)
 }

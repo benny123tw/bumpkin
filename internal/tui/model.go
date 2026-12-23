@@ -34,6 +34,7 @@ const (
 	stateConfirm
 	stateExecuting
 	stateExecutingHooks
+	statePushing
 	stateDone
 	stateError
 )
@@ -86,8 +87,8 @@ type Model struct {
 	commands      []string    // Hooks of phase
 	commandIndex  int
 	hookLines     <-chan hooks.OutputLine
-	cancelHook    context.CancelFunc
-	cancelPressed time.Time // First ctrl+c of the running hook
+	cancel        context.CancelFunc // Of the running hook or push
+	cancelPressed time.Time          // First ctrl+c of the running hook or push
 }
 
 // Run starts the TUI. It ignores the version fields of config.
@@ -224,7 +225,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "ctrl+c":
 		return m.handleCtrlC()
 	case "q":
-		if m.state == stateExecuting || m.state == stateExecutingHooks {
+		if m.state == stateExecuting || m.state == stateExecutingHooks || m.state == statePushing {
 			return m, nil
 		}
 		return m, tea.Quit
@@ -252,23 +253,25 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.hookPane.scroll(key)
 	case stateDone, stateError:
 		return m, tea.Quit
-	case stateLoading, stateExecuting:
+	case stateLoading, stateExecuting, statePushing:
 	}
 	return m, nil
 }
 
-// handleCtrlC quits, except while a release is running. Then a hook takes two
-// presses to cancel, and tagging and pushing cannot be interrupted.
+// handleCtrlC quits, except while a release is running. Then a hook or a push takes two
+// presses to cancel, and tagging cannot be interrupted.
 func (m Model) handleCtrlC() (tea.Model, tea.Cmd) {
 	switch {
 	case m.state == stateExecuting:
 		return m, nil
-	case m.state != stateExecutingHooks:
+	case m.state != stateExecutingHooks && m.state != statePushing:
 		return m, tea.Quit
 	case m.cancelArmed():
-		m.cancelHook()
+		m.cancel()
 		m.cancelPressed = time.Time{}
-		m.err, m.state = errors.New("hook cancelled by user"), stateError
+		if m.state == stateExecutingHooks { // A push may still succeed, so wait for its result
+			m.err, m.state = errors.New("hook cancelled by user"), stateError
+		}
 	default:
 		m.cancelPressed = time.Now()
 	}
@@ -408,8 +411,7 @@ func (m *Model) finishPhase(phase hooks.Phase) tea.Cmd {
 		return m.createTag
 	case hooks.PostTag:
 		if !m.config.NoPush && m.hasRemote {
-			m.state = stateExecuting
-			return m.pushTag
+			return m.startPush()
 		}
 	case hooks.PostPush:
 	}
@@ -423,7 +425,7 @@ func (m *Model) startHook() tea.Cmd {
 	m.cancelPressed = time.Time{}
 
 	var ctx context.Context
-	ctx, m.cancelHook = context.WithCancel(context.Background())
+	ctx, m.cancel = context.WithCancel(context.Background())
 	lines, done := hooks.Stream(ctx, command, hooks.Context{
 		Version:         strings.TrimPrefix(m.tagName, m.config.Prefix),
 		PreviousVersion: m.current.String(),
@@ -449,7 +451,7 @@ func waitForLine(lines <-chan hooks.OutputLine) tea.Cmd {
 }
 
 func (m *Model) finishHook(err error) tea.Cmd {
-	m.cancelHook()
+	m.cancel()
 	if err != nil {
 		if m.phase != hooks.PostPush {
 			m.err, m.state = err, stateError
@@ -479,12 +481,25 @@ func (m Model) createTag() tea.Msg {
 	return tagCreatedMsg{head}
 }
 
-func (m Model) pushTag() tea.Msg {
-	if !m.config.DryRun {
-		err := m.config.Repository.PushTag(context.Background(), m.tagName, m.config.Remote)
-		if err != nil {
+func (m *Model) startPush() tea.Cmd {
+	m.state, m.cancelPressed = statePushing, time.Time{}
+	ctx, cancel := context.WithCancel(context.Background())
+	m.cancel = cancel
+	repo, tag, remote, dryRun := m.config.Repository, m.tagName, m.config.Remote, m.config.DryRun
+	return func() tea.Msg {
+		defer cancel()
+		if dryRun {
+			return tagPushedMsg{}
+		}
+		err := repo.PushTag(ctx, tag, remote)
+		switch {
+		case errors.Is(err, context.Canceled):
+			return errorMsg{
+				fmt.Errorf("push cancelled by user, but the tag %s exists locally", tag),
+			}
+		case err != nil:
 			return errorMsg{fmt.Errorf("failed to push tag: %w", err)}
 		}
+		return tagPushedMsg{}
 	}
-	return tagPushedMsg{}
 }

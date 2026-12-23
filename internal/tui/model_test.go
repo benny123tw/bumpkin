@@ -74,6 +74,7 @@ func TestScreens(t *testing.T) {
 	tagging.press("enter", "y")
 	done := *tagging
 	done.send(tagCreatedMsg{strings.Repeat("abcd", 10)})
+	pushing := *(&ui{done.Model}).press("ctrl+c")
 	pushed := done
 	pushed.send(tagPushedMsg{})
 	pushed.warnings = []string{"hook 'x' failed: no"}
@@ -107,6 +108,8 @@ func TestScreens(t *testing.T) {
 		{"hooks", running},
 		{"cancelling", cancelling},
 		{"tagging", tagging},
+		{"pushing", &done},
+		{"cancelling push", &pushing},
 		{"done", &pushed},
 		{"failed", &failed},
 	} {
@@ -285,7 +288,7 @@ func TestCostDoesNotDependOnTheLength(t *testing.T) {
 }
 
 // release runs the real program on a repository and confirms the recommended version.
-// It presses keys when the first line of hook output arrives.
+// It presses keys when a line of hook output arrives and when the push starts.
 func release(t *testing.T, repo *gittest.Repo, config executor.Request, keys ...string) *ui {
 	t.Helper()
 	r, err := git.Open(repo.Dir)
@@ -300,10 +303,14 @@ func release(t *testing.T, repo *gittest.Repo, config executor.Request, keys ...
 			}
 		}()
 	}
+	pushing := false
 	program = tea.NewProgram(newModel(config), tea.WithInput(nil), tea.WithOutput(io.Discard),
 		tea.WithContext(t.Context()), tea.WithFilter(func(model tea.Model, msg tea.Msg) tea.Msg {
 			if state := model.(Model).state; state == stateDone || state == stateError {
 				return tea.QuitMsg{}
+			} else if state == statePushing && !pushing {
+				pushing = true
+				send(keys...)
 			}
 			switch msg.(type) {
 			case repoLoadedMsg:
@@ -402,6 +409,21 @@ func TestCancel(t *testing.T) {
 	}, 10*time.Second, 10*time.Millisecond, "the hook still runs")
 }
 
+// TestCancelPush checks that a push that hangs can be left, and that the result is true.
+func TestCancelPush(t *testing.T) {
+	t.Parallel()
+	repo := gittest.New(t, "a")
+	remote := repo.AddRemote(remoteName)
+	repo.Write(".git/hooks/pre-push", "#!/bin/sh\nexec sleep 20\n")
+	start := time.Now()
+	u := release(t, repo, executor.Request{}, "ctrl+c", "ctrl+c")
+	assert.Less(t, time.Since(start), 10*time.Second)
+	assert.Equal(t, stateError, u.state)
+	assert.Contains(t, u.text(), "push cancelled by user, but the tag v0.0.1 exists locally")
+	assert.Equal(t, "v0.0.1", repo.Git("tag"))
+	assert.Empty(t, remote.Git("tag"))
+}
+
 // TestCancelledHookHasNoSayAnyMore lets a hook report its result after the cancellation,
 // which happens if it ends at the same moment. No phase goes on, and the message stays.
 func TestCancelledHookHasNoSayAnyMore(t *testing.T) {
@@ -480,6 +502,23 @@ func TestFastTyping(t *testing.T) {
 	assert.Equal(t, "2.0.0", u.customInput.Value())
 }
 
+// TestPanes covers keys that the state explorer does not press or compare.
+func TestPanes(t *testing.T) {
+	u := newUI(executor.Request{}, "1.2.3", 40, 30).press("shift+tab")
+	assert.True(t, u.commitsFocused)
+	for _, key := range []string{"esc", "enter"} {
+		u.press("enter")
+		assert.True(t, u.showingDetail)
+		u.press(key)
+		assert.False(t, u.showingDetail, key)
+	}
+	u.press("G", "shift+tab")
+	assert.False(t, u.commitsFocused)
+	before := u.text()
+	u.press("enter", "n")
+	assert.Equal(t, before, u.text(), "the list keeps its position")
+}
+
 // TestFinishedHooksAreReleased covers 1342797: the context of a hook does not outlive it.
 func TestFinishedHooksAreReleased(t *testing.T) {
 	u := newUI(
@@ -490,8 +529,8 @@ func TestFinishedHooksAreReleased(t *testing.T) {
 	).press("enter", "y")
 	for range 2 {
 		released := false
-		cancel := u.cancelHook
-		u.cancelHook = func() { released = true; cancel() }
+		cancel := u.cancel
+		u.cancel = func() { released = true; cancel() }
 		u.send(hookDoneMsg{})
 		assert.True(t, released)
 	}

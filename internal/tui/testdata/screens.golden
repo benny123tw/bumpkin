@@ -226,6 +226,21 @@ Confirm Version Bump
 ⣾  Creating tag...
 
 please wait...
+=== pushing
+🎃 bumpkin
+
+
+⣾  Pushing tag...
+
+please wait...
+=== cancelling push
+🎃 bumpkin
+
+
+⣾  Pushing tag...
+  Press ctrl+c again to cancel
+
+please wait...
 === done
 🎃 bumpkin
 
