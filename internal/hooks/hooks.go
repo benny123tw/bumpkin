@@ -3,7 +3,9 @@ package hooks
 
 import (
 	"bufio"
+	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -25,8 +27,11 @@ const (
 	PostPush Phase = "post-push" // Fail-open: a failure is only a warning
 )
 
-// Context is the release information that hooks receive as environment variables, and the
-// directory they run in.
+// ErrFailed is in the chain of every error of a hook that ran and failed.
+var ErrFailed = errors.New("hook failed")
+
+// Context is the release information that hooks receive as environment variables, and how
+// they run.
 type Context struct {
 	Version         string
 	PreviousVersion string
@@ -36,7 +41,8 @@ type Context struct {
 	CommitHash      string
 	DryRun          bool
 
-	Dir string // Where the hooks run. Empty means the working directory.
+	Dir    string   // Where the hooks run. Empty means the working directory.
+	Stdout *os.File // Where Run and RunFailOpen send the output. Nil means os.Stdout.
 }
 
 func (c Context) env() []string {
@@ -73,9 +79,9 @@ func run(ctx context.Context, command string, hookCtx Context) error {
 	if cmd == nil {
 		return nil
 	}
-	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	cmd.Stdout, cmd.Stderr = cmp.Or(hookCtx.Stdout, os.Stdout), os.Stderr
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("hook '%s' failed: hook failed: %w", command, err)
+		return fmt.Errorf("hook '%s' failed: %w: %w", command, ErrFailed, err)
 	}
 	return nil
 }
@@ -165,7 +171,7 @@ func stream(cmd *exec.Cmd, lines chan<- OutputLine) error {
 	close(ended)
 
 	if err := cmd.Wait(); err != nil {
-		return fmt.Errorf("hook failed: %w", err)
+		return fmt.Errorf("%w: %w", ErrFailed, err)
 	}
 	return nil
 }

@@ -64,12 +64,9 @@ func exists(path string) bool {
 	return !errors.Is(err, fs.ErrNotExist)
 }
 
-// LoadFile loads a config file. A missing file or an empty value yields the default.
+// LoadFile loads a config file. An empty value yields the default.
 func LoadFile(path string) (*Config, error) {
 	data, err := os.ReadFile(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return Default(), nil
-	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to read config file: %w", err)
 	}

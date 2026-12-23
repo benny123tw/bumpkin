@@ -401,6 +401,51 @@ func TestRelease(t *testing.T) {
 	}
 }
 
+// TestRunReturnsTheResult checks the error that becomes the exit code.
+func TestRunReturnsTheResult(t *testing.T) {
+	errGit := errors.New("any other error")
+	for _, c := range []struct {
+		keys, hook string
+		want       error
+	}{
+		{"q", "", ErrCancelled},
+		{"\x03", "", ErrCancelled},
+		{"\rq", "", ErrCancelled},
+		{"\ry", "", nil},
+		{"\ry", "exit 3", hooks.ErrFailed},
+		{"\ry", "git tag v0.0.1", errGit},
+	} {
+		repo := gittest.New(t, "a")
+		config := withRepository(t, repo, executor.Request{HookDir: repo.Dir})
+		config.PreTagHooks = []string{c.hook}
+		keyboard, typist := io.Pipe()
+		filter := func(model tea.Model, msg tea.Msg) tea.Msg {
+			if state := model.(Model).state; state == stateDone || state == stateError {
+				return tea.QuitMsg{}
+			}
+			if _, loaded := msg.(repoLoadedMsg); loaded {
+				go func() { _, _ = typist.Write([]byte(c.keys)) }()
+			}
+			return msg
+		}
+		err := run(t.Context(), config,
+			tea.WithInput(keyboard), tea.WithOutput(io.Discard), tea.WithFilter(filter))
+		require.NoError(t, typist.Close())
+		switch c.want {
+		case nil:
+			require.NoError(t, err)
+			continue
+		case errGit:
+			require.NotErrorIs(t, err, hooks.ErrFailed)
+			require.NotErrorIs(t, err, ErrCancelled)
+			require.ErrorContains(t, err, "already exists")
+		default:
+			require.ErrorIs(t, err, c.want, "%+v", c)
+		}
+		require.ErrorAs(t, err, &ReleaseError{}, "the UI has shown it")
+	}
+}
+
 // TestNoLineIsLost runs the UI by hand, with hooks that print more than the channel holds.
 func TestNoLineIsLost(t *testing.T) {
 	u := newUI(executor.Request{
@@ -452,6 +497,7 @@ func TestCancelPush(t *testing.T) {
 	assert.Less(t, time.Since(start), 10*time.Second)
 	assert.Equal(t, stateError, u.state)
 	assert.Contains(t, u.text(), "push cancelled by user, but the tag v0.0.1 exists locally")
+	require.ErrorIs(t, u.err, ErrCancelled)
 	assert.Equal(t, "v0.0.1", repo.Git("tag"))
 	assert.Empty(t, remote.Git("tag"))
 }

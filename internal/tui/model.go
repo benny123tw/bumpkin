@@ -94,7 +94,19 @@ type Model struct {
 	cancelPressed time.Time          // First ctrl+c of the running hook or push
 }
 
-// Run starts the TUI. It ignores the version fields of config.
+// ErrCancelled is in the chain of the error if the user ended the UI before the release was done.
+var ErrCancelled = errors.New("cancelled by user")
+
+// ReleaseError is a failed release. The UI has already shown it.
+type ReleaseError struct{ Err error }
+
+func (e ReleaseError) Error() string { return e.Err.Error() }
+
+// Unwrap returns the reason.
+func (e ReleaseError) Unwrap() error { return e.Err }
+
+// Run starts the TUI. It ignores the version fields of config. It returns an error unless
+// the release is done.
 func Run(config executor.Request) error {
 	return run(context.Background(), config)
 }
@@ -105,12 +117,24 @@ func run(ctx context.Context, config executor.Request, options ...tea.ProgramOpt
 	defer stop()
 	options = append(options, tea.WithContext(ctx))
 	model, err := tea.NewProgram(newModel(config), options...).Run()
-	if m, ok := model.(Model); ok && m.hookLines != nil {
+	m, ok := model.(Model)
+	if !ok { // It has panicked
+		return fmt.Errorf("the UI has failed: %w", err)
+	}
+	if m.hookLines != nil {
 		m.cancel()
 		for range m.hookLines { // Until the hook has ended
 		}
 	}
-	return err
+	switch {
+	case m.state == stateDone:
+		return nil
+	case m.state == stateError:
+		return ReleaseError{m.err}
+	case err == nil, errors.Is(err, tea.ErrInterrupted), ctx.Err() != nil:
+		return ReleaseError{ErrCancelled}
+	}
+	return fmt.Errorf("the UI has failed: %w", err)
 }
 
 func newModel(config executor.Request) Model {
@@ -286,7 +310,7 @@ func (m Model) handleCtrlC() (tea.Model, tea.Cmd) {
 		m.cancel()
 		m.cancelPressed = time.Time{}
 		if m.state == stateExecutingHooks { // A push may still succeed, so wait for its result
-			m.err, m.state = errors.New("hook cancelled by user"), stateError
+			m.err, m.state = fmt.Errorf("hook %w", ErrCancelled), stateError
 		}
 	default:
 		m.cancelPressed = time.Now()
@@ -519,7 +543,7 @@ func (m *Model) startPush() tea.Cmd {
 		switch {
 		case errors.Is(err, context.Canceled):
 			return errorMsg{
-				fmt.Errorf("push cancelled by user, but the tag %s exists locally", tag),
+				fmt.Errorf("push %w, but the tag %s exists locally", ErrCancelled, tag),
 			}
 		case err != nil:
 			return errorMsg{fmt.Errorf("failed to push tag: %w", err)}

@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"errors"
 	"fmt"
 
 	"github.com/spf13/cobra"
@@ -21,7 +20,14 @@ to quickly check the current version without launching the interactive UI.`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			repo, err := git.Open(".")
 			if err != nil {
-				return errors.New("not a git repository")
+				return &ExitError{Code: ExitNotGitRepo, Message: "not a git repository"}
+			}
+			if !cmd.Flags().Changed("prefix") {
+				cfg, err := nearestConfig(cmd)
+				if err != nil {
+					return fmt.Errorf("failed to get working directory: %w", err)
+				}
+				prefix = cfg.Prefix
 			}
 			tag, err := repo.LatestTag(prefix)
 			if err != nil {

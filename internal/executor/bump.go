@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"os"
 
 	"github.com/benny123tw/bumpkin/internal/git"
 	"github.com/benny123tw/bumpkin/internal/hooks"
@@ -25,7 +26,8 @@ type Request struct {
 	PreTagHooks   []string
 	PostTagHooks  []string
 	PostPushHooks []string
-	HookDir       string // Default is the working directory
+	HookDir       string   // Default is the working directory
+	HookStdout    *os.File // Default is os.Stdout. The interactive UI shows the output itself
 }
 
 // Result is the outcome of a version bump.
@@ -39,8 +41,8 @@ type Result struct {
 	PostPushWarnings []string // Failed post-push hooks
 }
 
-// NextVersion returns the version that bumpType leads to from previous.
-func NextVersion(
+// nextVersion returns the version that bumpType leads to from previous.
+func nextVersion(
 	previous version.Version, bumpType version.BumpType, custom string,
 ) (version.Version, error) {
 	if bumpType != version.BumpCustom {
@@ -62,7 +64,7 @@ func Execute(ctx context.Context, req Request) (*Result, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to get latest tag: %w", err)
 	}
-	next, err := NextVersion(previous, req.BumpType, req.CustomVersion)
+	next, err := nextVersion(previous, req.BumpType, req.CustomVersion)
 	if err != nil {
 		return nil, fmt.Errorf("invalid custom version: %w", err)
 	}
@@ -88,6 +90,7 @@ func Execute(ctx context.Context, req Request) (*Result, error) {
 		Remote:          req.Remote,
 		CommitHash:      head,
 		Dir:             req.HookDir,
+		Stdout:          req.HookStdout,
 	}
 
 	for _, command := range req.PreTagHooks {

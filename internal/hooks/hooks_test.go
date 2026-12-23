@@ -36,7 +36,7 @@ func collect(t *testing.T, command string, hookCtx Context) (stdout, stderr []st
 func TestEnvironment(t *testing.T) {
 	dir, err := filepath.EvalSymlinks(t.TempDir())
 	require.NoError(t, err)
-	c := Context{"1.3.0", "1.2.3", "v1.3.0", "v", "up stream", "abc'\"$x", true, dir}
+	c := Context{"1.3.0", "1.2.3", "v1.3.0", "v", "up stream", "abc'\"$x", true, dir, nil}
 	want := []string{
 		"VERSION=1.3.0", "TAG=v1.3.0", "BUMPKIN_VERSION=1.3.0", "BUMPKIN_PREVIOUS_VERSION=1.2.3",
 		"BUMPKIN_TAG=v1.3.0", "BUMPKIN_PREFIX=v", "BUMPKIN_REMOTE=up stream",
@@ -154,6 +154,7 @@ func TestFailures(t *testing.T) {
 			require.NoError(t, err)
 		} else {
 			require.EqualError(t, err, warnings[0])
+			require.ErrorIs(t, err, ErrFailed)
 		}
 		assert.Equal(t, untilFailure, ran())
 
@@ -181,7 +182,9 @@ func TestCancellation(t *testing.T) {
 		lines, done := Stream(ctx, command, Context{})
 		assert.Equal(t, "started", (<-lines).Text)
 		cancel()
-		require.EqualError(t, <-done, "hook failed: signal: killed")
+		err := <-done
+		require.EqualError(t, err, "hook failed: signal: killed")
+		require.ErrorIs(t, err, ErrFailed)
 		assert.Less(t, time.Since(start), 10*time.Second, command)
 	}
 }
