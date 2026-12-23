@@ -158,6 +158,22 @@ func TestSubdirectoriesUseTheSameConfig(t *testing.T) {
 	assert.Contains(t, stdout, "Tag: b-0.0.1\n")
 }
 
+// TestForeignRepository checks that a config in a parent directory is ignored if git does
+// not trust that repository, since anybody could put hooks into it.
+func TestForeignRepository(t *testing.T) {
+	repo := setup(t)
+	repo.Write(".bumpkin.yaml", "hooks: {pre-tag: ['echo hook']}")
+	repo.Write("mine/file", "")
+	t.Chdir("mine")
+	for _, foreign := range []bool{true, false} {
+		t.Setenv("GIT_TEST_ASSUME_DIFFERENT_OWNER", fmt.Sprint(foreign))
+		stdout, stderr, err := bumpkin(t, "--patch", "--yes", "--no-push")
+		require.NoError(t, err)
+		assert.Equal(t, !foreign, strings.Contains(stdout, "hook"))
+		assert.Equal(t, foreign, strings.Contains(stderr, "dubious ownership"), stderr)
+	}
+}
+
 // TestBrokenConfig covers f1b1c8e: only a file that the user asked for is an error.
 func TestBrokenConfig(t *testing.T) {
 	repo := setup(t)

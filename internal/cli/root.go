@@ -162,6 +162,9 @@ func (o *rootOptions) loadConfig(cmd *cobra.Command) (*config.Config, error) {
 		return nil, fmt.Errorf("failed to get working directory: %w", err)
 	}
 	cfg, err := config.Load(dir)
+	if err == nil && cfg.Dir != "" && cfg.Dir != dir {
+		err = git.CheckTrusted(cmd.Context(), cfg.Dir) // Its hooks may be somebody else's
+	}
 	if err != nil {
 		fmt.Fprintf(cmd.ErrOrStderr(),
 			"Warning: failed to load config: %v (using defaults)\n", err)

@@ -1,10 +1,13 @@
 package git
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -74,6 +77,17 @@ func (s tolerantStorage) Config() (*config.Config, error) {
 		cfg.Raw.Section("extensions").RemoveOption("worktreeConfig")
 	}
 	return cfg, err
+}
+
+// CheckTrusted returns an error if git refuses to work in dir, above all because the
+// repository belongs to another user.
+func CheckTrusted(ctx context.Context, dir string) error {
+	cmd := exec.CommandContext(ctx, "git", "rev-parse")
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("git does not trust %s: %w: %s", dir, err, bytes.TrimSpace(out))
+	}
+	return nil
 }
 
 // findGitDir walks up from path to the worktree root and returns it with its git directory.
