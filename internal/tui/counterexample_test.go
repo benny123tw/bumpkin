@@ -34,13 +34,6 @@ func TestCounterexample_TypingQQuits(t *testing.T) {
 	assert.Equal(t, tea.QuitMsg{}, cmd())
 }
 
-// Bubble Tea merges characters that arrive in one read into one key.
-func TestCounterexample_FastKeysAreDropped(t *testing.T) {
-	u := newUI(executor.Request{}, "1.2.3", 1, 30)
-	u.send(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("jj")})
-	assert.Equal(t, "v1.2.4", u.press("enter").tagName, "two steps down lead to v2.0.0")
-}
-
 func TestCounterexample_CustomVersionIsNotNormalized(t *testing.T) {
 	u := typeVersion("2", "enter")
 	assert.Equal(t, "v2", u.tagName, "the CLI makes v2.0.0 of the same input")

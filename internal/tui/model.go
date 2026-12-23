@@ -136,7 +136,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var cmd tea.Cmd
 	switch msg := msg.(type) {
 	case tea.KeyMsg:
-		return m.handleKey(msg)
+		return m.handleKeys(msg)
 	case tea.WindowSizeMsg:
 		m.resize(msg.Width, msg.Height)
 	case spinner.TickMsg:
@@ -199,6 +199,20 @@ func (m *Model) showRepository(msg repoLoadedMsg) {
 		}
 	}
 	m.state = stateVersionSelect
+}
+
+// handleKeys splits characters that were typed so fast that they arrive as one message.
+func (m Model) handleKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if msg.Paste || len(msg.Runes) < 2 || m.state == stateCustomInput {
+		return m.handleKey(msg)
+	}
+	var model tea.Model = m
+	cmds := make([]tea.Cmd, len(msg.Runes))
+	for i, r := range msg.Runes {
+		key := tea.KeyMsg{Type: msg.Type, Runes: []rune{r}, Alt: msg.Alt}
+		model, cmds[i] = model.(Model).handleKey(key)
+	}
+	return model, tea.Batch(cmds...)
 }
 
 func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {

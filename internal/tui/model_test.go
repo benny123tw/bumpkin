@@ -440,6 +440,39 @@ func TestDryRunChangesNothing(t *testing.T) {
 	assert.Empty(t, remote.Git("tag"))
 }
 
+// TestFastTyping sends the same characters one by one and merged at random, as they arrive
+// from a slow terminal. The result is the same.
+func TestFastTyping(t *testing.T) {
+	r := rand.New(rand.NewPCG(1, 2)) //nolint:gosec // Reproducible test data
+	for range 500 {
+		slow := newUI(executor.Request{}, "1.2.3", 9, 30)
+		fast := newUI(executor.Request{}, "1.2.3", 9, 30)
+		for range 6 {
+			var burst []rune
+			for range 1 + r.IntN(5) {
+				burst = append(burst, []rune("jjkkgGhlny")[r.IntN(10)])
+			}
+			for _, key := range burst {
+				slow.press(string(key))
+			}
+			fast.send(tea.KeyMsg{Type: tea.KeyRunes, Runes: burst})
+			if slow.state == stateVersionSelect && r.IntN(3) == 0 {
+				slow.press("enter")
+				fast.press("enter")
+			}
+			require.Equal(t, slow.text(), fast.text(), string(burst))
+		}
+	}
+
+	// Pasted text is no key press, and the version input takes all characters at once.
+	u := newUI(executor.Request{}, "1.2.3", 1, 30)
+	u.send(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("jj"), Paste: true})
+	assert.Zero(t, u.selectedOption)
+	u.press("down", "down", "down", "down", "enter")
+	u.send(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("2.0.0")})
+	assert.Equal(t, "2.0.0", u.customInput.Value())
+}
+
 // TestFinishedHooksAreReleased covers 1342797: the context of a hook does not outlive it.
 func TestFinishedHooksAreReleased(t *testing.T) {
 	u := newUI(
