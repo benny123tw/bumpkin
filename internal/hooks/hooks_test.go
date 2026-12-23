@@ -168,23 +168,20 @@ func TestCancellation(t *testing.T) {
 	cancel()
 	require.ErrorIs(t, Run(cancelled, []string{"exit 0"}, Context{}), context.Canceled)
 
-	ctx, cancel := context.WithCancel(t.Context())
-	start := time.Now()
-	lines, done := Stream(ctx, "echo started; exec sleep 30", Context{})
-	assert.Equal(t, "started", (<-lines).Text)
-	cancel()
-	require.EqualError(t, <-done, "hook failed: signal: killed")
-	assert.Less(t, time.Since(start), 10*time.Second)
-}
-
-// The tests below document invariants that do not hold. Each passes while the bug exists.
-
-func TestCounterexample_CancellingLeavesChildrenRunning(t *testing.T) {
-	file := filepath.Join(t.TempDir(), "survivor")
-	ctx, cancel := context.WithCancel(t.Context())
-	lines, done := Stream(ctx, "(echo started; sleep 0.3; touch "+file+"); true", Context{})
-	assert.Equal(t, "started", (<-lines).Text)
-	cancel()
-	require.Error(t, <-done)
-	assert.FileExists(t, file)
+	// The output stays open until the last process has ended, so done waits for all of them.
+	// It does not wait for a process that has left the group, like the last one.
+	for _, command := range []string{
+		"echo started; exec sleep 30",
+		"echo started; sleep 30; true",
+		"echo started; (sleep 30; true) & wait",
+		`perl -MPOSIX -e '$| = 1; setsid; print "started\n"; sleep 30' & wait`,
+	} {
+		ctx, cancel := context.WithCancel(t.Context())
+		start := time.Now()
+		lines, done := Stream(ctx, command, Context{})
+		assert.Equal(t, "started", (<-lines).Text)
+		cancel()
+		require.EqualError(t, <-done, "hook failed: signal: killed")
+		assert.Less(t, time.Since(start), 10*time.Second, command)
+	}
 }

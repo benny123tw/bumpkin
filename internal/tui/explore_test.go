@@ -151,7 +151,10 @@ func (n node) next() (all []node) {
 			n.send("large", tea.WindowSizeMsg{Width: 80, Height: 60}))
 	}
 	if n.model.hookPane != nil && len(n.model.hookPane.lines) == 0 {
-		all = append(all, n.send("line", hookLineMsg{Text: "out"}))
+		line := n
+		model, _ := clone(n.model).Update(hookLineMsg{Text: "out"}) // The result is already pending
+		line.model, line.path = model.(Model), n.path+" line"
+		all = append(all, line)
 	}
 	if n.model.cancelArmed() {
 		later := n

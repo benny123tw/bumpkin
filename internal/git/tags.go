@@ -61,15 +61,16 @@ func (r *Repository) LatestVersion(prefix string) (version.Version, *Tag, error)
 	return tag.Version, tag, nil
 }
 
-// CreateTag creates an annotated tag at HEAD, with HEAD's author as the tagger.
-func (r *Repository) CreateTag(name, message string) error {
+// CreateTag creates an annotated tag at HEAD, with HEAD's author as the tagger. It returns
+// the hash of the tagged commit.
+func (r *Repository) CreateTag(name, message string) (string, error) {
 	head, err := r.repo.Head()
 	if err != nil {
-		return fmt.Errorf("failed to get HEAD: %w", err)
+		return "", fmt.Errorf("failed to get HEAD: %w", err)
 	}
 	commit, err := r.repo.CommitObject(head.Hash())
 	if err != nil {
-		return fmt.Errorf("failed to get commit: %w", err)
+		return "", fmt.Errorf("failed to get commit: %w", err)
 	}
 
 	_, err = r.repo.CreateTag(name, commit.Hash, &gogit.CreateTagOptions{
@@ -81,10 +82,10 @@ func (r *Repository) CreateTag(name, message string) error {
 		Message: message,
 	})
 	if errors.Is(err, gogit.ErrTagExists) {
-		return fmt.Errorf("tag %q already exists", name)
+		return "", fmt.Errorf("tag %q already exists", name)
 	}
 	if err != nil {
-		return fmt.Errorf("failed to create tag: %w", err)
+		return "", fmt.Errorf("failed to create tag: %w", err)
 	}
-	return nil
+	return commit.Hash.String(), nil
 }

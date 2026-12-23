@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -375,6 +376,22 @@ func TestHelpListsEveryCommandAndFlag(t *testing.T) {
 	}
 }
 
+// TestDocumentedVariables checks that hooks get every variable that the README and the
+// config template name.
+func TestDocumentedVariables(t *testing.T) {
+	readme, err := os.ReadFile("../../README.md")
+	require.NoError(t, err)
+	names := regexp.MustCompile(`BUMPKIN_[A-Z_]+`).FindAllString(string(readme)+configTemplate, -1)
+	require.Contains(t, names, "BUMPKIN_COMMIT")
+	repo := setup(t)
+	repo.Write(
+		".bumpkin.yaml",
+		"hooks: {pre-tag: ['printenv "+strings.Join(names, " && printenv ")+"']}",
+	)
+	stdout, _, err := bumpkin(t, "--patch", "--yes", "--no-push")
+	require.NoError(t, err, stdout)
+}
+
 // The tests below document invariants that do not hold. Each passes while the bug exists.
 
 func TestCounterexample_CurrentIgnoresTheConfig(t *testing.T) {
@@ -411,18 +428,6 @@ func TestCounterexample_ExitCodesFourToSixAreNeverUsed(t *testing.T) {
 	repo.Git("tag", "v1.2.4")
 	_, _, err = bumpkin(t, "--patch", "--yes", "--no-push", "--no-hooks")
 	require.NoError(t, err, "instead of 4")
-}
-
-func TestCounterexample_TemplateNamesAnUnknownVariable(t *testing.T) {
-	assert.Contains(t, configTemplate, "${BUMPKIN_NEW_VERSION}")
-	repo := setup(t)
-	repo.Write(
-		".bumpkin.yaml",
-		"hooks: {pre-tag: ['echo \"[${BUMPKIN_NEW_VERSION}] $BUMPKIN_VERSION\"']}",
-	)
-	stdout, _, err := bumpkin(t, "--patch", "--yes", "--no-push")
-	require.NoError(t, err)
-	assert.True(t, strings.HasPrefix(stdout, "[] 1.2.4\n"), stdout)
 }
 
 func TestExitError(t *testing.T) {

@@ -378,13 +378,16 @@ func TestEmptyRepository(t *testing.T) {
 	require.ErrorContains(t, err, "failed to get HEAD")
 	_, err = r.CommitsSince(nil)
 	require.ErrorContains(t, err, "failed to get HEAD")
-	require.ErrorContains(t, r.CreateTag("v1.0.0", "x"), "failed to get HEAD")
+	_, err = r.CreateTag("v1.0.0", "x")
+	require.ErrorContains(t, err, "failed to get HEAD")
 }
 
 func TestCreateTag(t *testing.T) {
 	repo := gittest.New(t, "a", "b")
 	r := mustOpen(t, repo.Dir)
-	require.NoError(t, r.CreateTag("v1.0.0", "Release v1.0.0"))
+	commit, err := r.CreateTag("v1.0.0", "Release v1.0.0")
+	require.NoError(t, err)
+	assert.Equal(t, repo.Git("rev-parse", "v1.0.0^{commit}"), commit)
 	assert.Equal(t, "tag Ann Release v1.0.0",
 		repo.Git("tag", "--list", "--format=%(objecttype) %(taggername) %(contents)"))
 	head, err := r.GetHEAD()
@@ -392,7 +395,8 @@ func TestCreateTag(t *testing.T) {
 	assert.Equal(t, head, repo.Git("rev-parse", "v1.0.0^{commit}"))
 
 	repo.Git("commit", "-q", "--allow-empty", "-m", "c")
-	require.EqualError(t, r.CreateTag("v1.0.0", "again"), `tag "v1.0.0" already exists`)
+	_, err = r.CreateTag("v1.0.0", "again")
+	require.EqualError(t, err, `tag "v1.0.0" already exists`)
 	assert.Equal(t, head, repo.Git("rev-parse", "v1.0.0^{commit}"), "an existing tag never moves")
 }
 

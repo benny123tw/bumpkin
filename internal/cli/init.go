@@ -27,7 +27,7 @@ hooks:
 
   # Commands to run after creating the tag
   # post-tag:
-  #   - echo "Tagged ${BUMPKIN_NEW_VERSION}"
+  #   - echo "Tagged ${BUMPKIN_TAG}"
 
   # Commands to run after pushing
   # post-push:

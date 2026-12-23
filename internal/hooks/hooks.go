@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Phase is the point of a release at which a hook runs.
@@ -105,7 +106,8 @@ type OutputLine struct {
 	Stderr bool
 }
 
-// Stream starts a command and returns its output lines and its result.
+// Stream starts a command and returns its output lines and its result. Unlike with Run,
+// a cancellation also ends the processes that the command has started.
 //
 // The result arrives after the last line has been sent, and both channels are then
 // closed. The caller must keep receiving lines: a full channel blocks the hook.
@@ -134,6 +136,24 @@ func stream(cmd *exec.Cmd, lines chan<- OutputLine) error {
 	if err != nil {
 		return fmt.Errorf("failed to create stderr pipe: %w", err)
 	}
+	ended := make(chan struct{})
+	setGroup(cmd)
+	cmd.Cancel = func() error {
+		err := kill(cmd)
+		// On macOS, a process that is just being started can miss the signal, so repeat it.
+		for range 100 {
+			select {
+			case <-ended:
+				_ = kill(cmd)
+				return err
+			case <-time.After(10 * time.Millisecond):
+				_ = kill(cmd)
+			}
+		}
+		// A process that has left the group keeps the output open. Do not wait for it.
+		_, _ = stdout.Close(), stderr.Close()
+		return err
+	}
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("failed to start hook: %w", err)
 	}
@@ -142,6 +162,7 @@ func stream(cmd *exec.Cmd, lines chan<- OutputLine) error {
 	readers.Go(func() { sendLines(stdout, false, lines) })
 	readers.Go(func() { sendLines(stderr, true, lines) })
 	readers.Wait()
+	close(ended)
 
 	if err := cmd.Wait(); err != nil {
 		return fmt.Errorf("hook failed: %w", err)

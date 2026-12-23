@@ -90,17 +90,24 @@ func Execute(ctx context.Context, req Request) (*Result, error) {
 		Dir:             req.HookDir,
 	}
 
-	if err := hooks.Run(ctx, req.PreTagHooks, hookCtx); err != nil {
-		return result, fmt.Errorf("pre-tag hook failed: %w", err)
+	for _, command := range req.PreTagHooks {
+		if err := hooks.Run(ctx, []string{command}, hookCtx); err != nil {
+			return result, fmt.Errorf("pre-tag hook failed: %w", err)
+		}
+		// The hook may have made a commit, which is then the one to tag.
+		if hookCtx.CommitHash, err = req.Repository.GetHEAD(); err != nil {
+			return result, err
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return result, fmt.Errorf("cancelled before the tag was created: %w", err)
 	}
 
-	if err := req.Repository.CreateTag(result.TagName, "Release "+result.TagName); err != nil {
+	commit, err := req.Repository.CreateTag(result.TagName, "Release "+result.TagName)
+	if err != nil {
 		return result, fmt.Errorf("failed to create tag: %w", err)
 	}
-	result.TagCreated = true
+	result.TagCreated, result.CommitHash, hookCtx.CommitHash = true, commit, commit
 
 	if err := hooks.Run(ctx, req.PostTagHooks, hookCtx); err != nil {
 		return result, fmt.Errorf("post-tag hook failed (tag already created): %w", err)

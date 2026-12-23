@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -43,6 +42,14 @@ func newUI(config executor.Request, current string, n, height int) *ui {
 	return u
 }
 
+// anyRepo returns a repository for hooks, which need the commit of HEAD.
+func anyRepo(t *testing.T) *git.Repository {
+	t.Helper()
+	repo, err := git.Open(gittest.New(t, "a").Dir)
+	require.NoError(t, err)
+	return repo
+}
+
 func (u *ui) send(msgs ...tea.Msg) {
 	for _, msg := range msgs {
 		model, _ := u.Update(msg)
@@ -61,7 +68,7 @@ func (u *ui) text() string { return ansi.Strip(u.View()) }
 
 // TestScreens compares every screen with testdata/screens.golden.
 func TestScreens(t *testing.T) {
-	config := executor.Request{PreTagHooks: []string{"true", "x"}}
+	config := executor.Request{Repository: anyRepo(t), PreTagHooks: []string{"true", "x"}}
 	ready := func() *ui { return newUI(config, "1.2.3", 3, 30) }
 	confirm := func() *ui { return ready().press("enter") }
 	running := confirm().press("y")
@@ -291,10 +298,7 @@ func TestCostDoesNotDependOnTheLength(t *testing.T) {
 // It presses keys when a line of hook output arrives and when the push starts.
 func release(t *testing.T, repo *gittest.Repo, config executor.Request, keys ...string) *ui {
 	t.Helper()
-	r, err := git.Open(repo.Dir)
-	require.NoError(t, err)
-	config.Repository, config.Prefix, config.Remote = r, "v", remoteName
-
+	config = withRepository(t, repo, config)
 	var program *tea.Program
 	send := func(keys ...string) {
 		go func() {
@@ -323,6 +327,16 @@ func release(t *testing.T, repo *gittest.Repo, config executor.Request, keys ...
 	model, err := program.Run()
 	require.NoError(t, err)
 	return &ui{model.(Model)}
+}
+
+func withRepository(
+	t *testing.T, repo *gittest.Repo, config executor.Request,
+) executor.Request {
+	t.Helper()
+	r, err := git.Open(repo.Dir)
+	require.NoError(t, err)
+	config.Repository, config.Prefix, config.Remote = r, "v", remoteName
+	return config
 }
 
 // TestRelease covers 717abc0 and 7c44f78 with real hooks and repositories. The state
@@ -387,26 +401,44 @@ func TestRelease(t *testing.T) {
 	}
 }
 
-// TestCancel checks that the second ctrl+c kills the hook and stops the release.
-func TestCancel(t *testing.T) {
-	t.Parallel()
-	repo := gittest.New(t, "a")
-	pidFile := repo.Dir + ".pid"
-	hook := "echo $$ > " + pidFile + "; echo started; exec sleep 60"
-	u := release(t, repo, executor.Request{PreTagHooks: []string{hook}}, "ctrl+c", "ctrl+c")
-	assert.Equal(t, stateError, u.state)
-	assert.Contains(t, u.text(), "hook cancelled by user")
-	assert.Empty(t, repo.Git("tag"))
+// TestNoLineIsLost runs the UI by hand, with hooks that print more than the channel holds.
+func TestNoLineIsLost(t *testing.T) {
+	u := newUI(executor.Request{
+		Repository: anyRepo(t), PreTagHooks: []string{"seq 1 3", " ", "seq 4 300", "printf 301"},
+	}, "1.2.3", 1, 30).press("enter")
+	model, cmd := u.Update(press("y"))
+	for model.(Model).state == stateExecutingHooks {
+		msg := cmd()
+		if batch, ok := msg.(tea.BatchMsg); ok {
+			require.Len(t, batch, 2, "the spinner and one that waits for the hook")
+			msg = batch[1]()
+		}
+		model, cmd = model.Update(msg)
+	}
+	var got, want []string
+	for _, line := range model.(Model).hookPane.lines {
+		got = append(got, line.Text)
+	}
+	for i := range 301 {
+		want = append(want, strconv.Itoa(i+1))
+	}
+	assert.Equal(t, want, got)
+}
 
-	content, err := os.ReadFile(pidFile)
-	require.NoError(t, err)
-	pid, err := strconv.Atoi(strings.TrimSpace(string(content)))
-	require.NoError(t, err)
-	process, err := os.FindProcess(pid)
-	require.NoError(t, err)
-	assert.Eventually(t, func() bool {
-		return process.Signal(syscall.Signal(0)) != nil
-	}, 10*time.Second, 10*time.Millisecond, "the hook still runs")
+// TestHooksGetTheCommit is the same as in the executor, for hooks that commit.
+func TestHooksGetTheCommit(t *testing.T) {
+	repo := gittest.New(t, "a")
+	repo.AddRemote(remoteName)
+	pre := `[ "$BUMPKIN_COMMIT" = "$(git rev-parse HEAD)" ] && git commit -q --allow-empty -m bump`
+	later := `[ "$BUMPKIN_COMMIT" = "$(git rev-parse "$TAG^{commit}")" ] && git commit -q --allow-empty -m next`
+	u := release(t, repo, executor.Request{
+		HookDir: repo.Dir, PreTagHooks: []string{pre, pre},
+		PostTagHooks: []string{later, later}, PostPushHooks: []string{later, later},
+	})
+	require.NoError(t, u.err)
+	assert.Empty(t, u.warnings)
+	assert.Equal(t, repo.Git("rev-parse", "HEAD~4"), u.commitHash)
+	assert.Equal(t, u.commitHash, repo.Git("rev-parse", "v0.0.1^{commit}"))
 }
 
 // TestCancelPush checks that a push that hangs can be left, and that the result is true.
@@ -427,11 +459,13 @@ func TestCancelPush(t *testing.T) {
 // TestCancelledHookHasNoSayAnyMore lets a hook report its result after the cancellation,
 // which happens if it ends at the same moment. No phase goes on, and the message stays.
 func TestCancelledHookHasNoSayAnyMore(t *testing.T) {
-	hook := []string{" "}
+	hook, repo := []string{" "}, anyRepo(t)
 	for i, next := range []tea.Msg{nil, tagCreatedMsg{}, tagPushedMsg{}} {
 		for _, result := range []error{nil, errors.New("hook failed: signal: killed")} {
 			u := newUI(
-				executor.Request{PreTagHooks: hook, PostTagHooks: hook, PostPushHooks: hook},
+				executor.Request{
+					Repository: repo, PreTagHooks: hook, PostTagHooks: hook, PostPushHooks: hook,
+				},
 				"1.2.3",
 				1,
 				30,
@@ -522,7 +556,7 @@ func TestPanes(t *testing.T) {
 // TestFinishedHooksAreReleased covers 1342797: the context of a hook does not outlive it.
 func TestFinishedHooksAreReleased(t *testing.T) {
 	u := newUI(
-		executor.Request{PreTagHooks: []string{" ", " "}},
+		executor.Request{Repository: anyRepo(t), PreTagHooks: []string{" ", " "}},
 		"1.2.3",
 		1,
 		30,
@@ -540,7 +574,9 @@ func TestFinishedHooksAreReleased(t *testing.T) {
 func TestPhasesDoNotShareOutput(t *testing.T) {
 	hook := []string{" ", " "}
 	u := newUI(
-		executor.Request{PreTagHooks: hook, PostTagHooks: hook, PostPushHooks: hook},
+		executor.Request{
+			Repository: anyRepo(t), PreTagHooks: hook, PostTagHooks: hook, PostPushHooks: hook,
+		},
 		"1.2.3",
 		1,
 		30,

@@ -212,25 +212,28 @@ func TestFailuresBeforeTheTag(t *testing.T) {
 	assert.Equal(t, "v1.0.0", repo.Git("tag"))
 }
 
-// The tests below document invariants that do not hold. Each passes while the bug exists.
-
-func TestCounterexample_CommitIsStaleIfAPreTagHookCommits(t *testing.T) {
+// TestHooksGetTheCommit covers hooks that commit. A pre-tag hook gets the commit that would
+// be tagged if it did nothing, and the later hooks and the result get the tagged one.
+func TestHooksGetTheCommit(t *testing.T) {
 	repo := gittest.New(t, "a")
-	before := repo.Git("rev-parse", "HEAD")
-	log := repo.Dir + ".log"
-	result, err := Execute(t.Context(), Request{
-		Repository: open(t, repo), BumpType: version.BumpPatch,
-		PreTagHooks:  []string{"cd " + repo.Dir + " && git commit -q --allow-empty -m bump"},
-		PostTagHooks: []string{"printf $BUMPKIN_COMMIT > " + log},
-	})
-	require.NoError(t, err)
-	assert.NotEqual(t, before, repo.Git("rev-parse", "v0.0.1^{commit}"), "the new commit is tagged")
-	assert.Equal(t, before, result.CommitHash)
-	seen, err := os.ReadFile(log)
-	require.NoError(t, err)
-	assert.Equal(t, before, string(seen))
+	repo.AddRemote("origin")
+	pre := `[ "$BUMPKIN_COMMIT" = "$(git rev-parse HEAD)" ] && git commit -q --allow-empty -m bump`
+	later := `[ "$BUMPKIN_COMMIT" = "$(git rev-parse "$TAG^{commit}")" ] && git commit -q --allow-empty -m next`
+	for _, repack := range []string{"", " && git repack -adq"} {
+		result, err := Execute(t.Context(), Request{
+			Repository: open(t, repo), BumpType: version.BumpPatch, HookDir: repo.Dir,
+			PreTagHooks:   []string{pre + repack, pre + repack},
+			PostTagHooks:  []string{later, later},
+			PostPushHooks: []string{later, later},
+		})
+		require.NoError(t, err)
+		assert.Empty(t, result.PostPushWarnings)
+		assert.Equal(t, repo.Git("rev-parse", result.TagName+"^{commit}"), result.CommitHash)
+		assert.Equal(t, repo.Git("rev-parse", "HEAD~4"), result.CommitHash)
+	}
 }
 
+// This test documents an invariant that does not hold. It passes while the bug exists.
 func TestCounterexample_ReleaseOfAStableVersionReportsAnExistingTag(t *testing.T) {
 	repo := gittest.New(t, "a")
 	repo.Git("tag", "v1.0.0")

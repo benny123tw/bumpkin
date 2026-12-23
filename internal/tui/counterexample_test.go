@@ -1,7 +1,6 @@
 package tui
 
 import (
-	"os"
 	"strings"
 	"testing"
 
@@ -67,46 +66,9 @@ func TestCounterexample_OutputUndoesScrolling(t *testing.T) {
 	assert.Equal(t, 21, p.offset)
 }
 
-func TestCounterexample_CommitIsMissingFromHooks(t *testing.T) {
-	repo := gittest.New(t, "a")
-	log := repo.Dir + ".log"
-	release(
-		t,
-		repo,
-		executor.Request{
-			NoPush:       true,
-			PostTagHooks: []string{`printf "[$BUMPKIN_COMMIT]" > ` + log},
-		},
-	)
-	content, err := os.ReadFile(log)
-	require.NoError(t, err)
-	assert.Equal(t, "[]", string(content))
-}
-
 func TestCounterexample_DryRunClaimsThatItTagged(t *testing.T) {
 	repo := gittest.New(t, "a")
 	u := release(t, repo, executor.Request{DryRun: true})
 	assert.Contains(t, u.text(), "Created tag: v0.0.1")
 	assert.Empty(t, repo.Git("tag"))
-}
-
-// The lines and the result of a hook arrive on different channels. If the result comes
-// first, the UI listens to the next hook and the lines that are left are lost.
-func TestCounterexample_LastLinesOfAHookCanBeLost(t *testing.T) {
-	u := newUI(
-		executor.Request{PreTagHooks: []string{"echo a; echo b", " "}},
-		"1.2.3",
-		1,
-		30,
-	).press("enter")
-	model, cmd := u.Update(press("y"))
-	u.Model = model.(Model)
-	first := u.hookLines
-	var result tea.Msg
-	for _, c := range cmd().(tea.BatchMsg)[2:] {
-		result = c()
-	}
-	u.send(result)
-	assert.NotEqual(t, first, u.hookLines)
-	assert.Len(t, first, 2, "nobody reads these")
 }
