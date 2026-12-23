@@ -1,105 +1,63 @@
+// Package config loads .bumpkin.yaml.
 package config
 
 import (
+	"cmp"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 
 	"gopkg.in/yaml.v3"
 )
 
-// Config represents the bumpkin configuration
+// FileNames are the config file names, in order of preference.
+var FileNames = []string{".bumpkin.yaml", ".bumpkin.yml"}
+
+// Config is the bumpkin configuration.
 type Config struct {
 	Prefix string `yaml:"prefix"`
 	Remote string `yaml:"remote"`
 	Hooks  Hooks  `yaml:"hooks"`
 }
 
-// Hooks contains pre-tag, post-tag, and post-push hooks
+// Hooks are the shell commands to run in each phase.
 type Hooks struct {
 	PreTag   []string `yaml:"pre-tag"`
 	PostTag  []string `yaml:"post-tag"`
 	PostPush []string `yaml:"post-push"`
 }
 
-// Default returns a config with default values
-func Default() *Config {
-	return &Config{
-		Prefix: "v",
-		Remote: "origin",
-		Hooks:  Hooks{},
-	}
-}
+// Default returns the configuration used when there is no config file.
+func Default() *Config { return &Config{Prefix: "v", Remote: "origin"} }
 
-// Load loads configuration from the given directory
-// It looks for .bumpkin.yaml or .bumpkin.yml
+// Load loads the first of FileNames that exists in dir, or the defaults if none does.
 func Load(dir string) (*Config, error) {
-	// Try .bumpkin.yaml first (preferred)
-	configPath := filepath.Join(dir, ".bumpkin.yaml")
-	if _, err := os.Stat(configPath); os.IsNotExist(err) {
-		// Try .bumpkin.yml as fallback
-		configPath = filepath.Join(dir, ".bumpkin.yml")
-		if _, err := os.Stat(configPath); os.IsNotExist(err) {
-			// No config file, return defaults
-			return Default(), nil
+	for _, name := range FileNames {
+		path := filepath.Join(dir, name)
+		if _, err := os.Stat(path); !errors.Is(err, fs.ErrNotExist) {
+			return LoadFile(path)
 		}
 	}
-
-	return LoadFile(configPath)
+	return Default(), nil
 }
 
-// LoadFile loads configuration from a specific file path
+// LoadFile loads a config file. A missing file or an empty value yields the default.
 func LoadFile(path string) (*Config, error) {
-	cfg := Default()
-
-	// If path doesn't exist, return defaults
-	if _, err := os.Stat(path); os.IsNotExist(err) {
-		return cfg, nil
-	}
-
 	data, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return Default(), nil
+	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to read config file: %w", err)
 	}
 
-	if err := yaml.Unmarshal(data, cfg); err != nil {
+	var cfg Config
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
 		return nil, fmt.Errorf("failed to parse config file: %w", err)
 	}
-
-	// Ensure defaults for unset values
-	if cfg.Prefix == "" {
-		cfg.Prefix = "v"
-	}
-	if cfg.Remote == "" {
-		cfg.Remote = "origin"
-	}
-
-	return cfg, nil
-}
-
-// Merge merges another config into this one, with the other config taking precedence
-func (c *Config) Merge(other *Config) *Config {
-	result := &Config{
-		Prefix: c.Prefix,
-		Remote: c.Remote,
-		Hooks:  c.Hooks,
-	}
-
-	if other.Prefix != "" {
-		result.Prefix = other.Prefix
-	}
-	if other.Remote != "" {
-		result.Remote = other.Remote
-	}
-	if len(other.Hooks.PreTag) > 0 {
-		result.Hooks.PreTag = other.Hooks.PreTag
-	}
-	if len(other.Hooks.PostTag) > 0 {
-		result.Hooks.PostTag = other.Hooks.PostTag
-	}
-	if len(other.Hooks.PostPush) > 0 {
-		result.Hooks.PostPush = other.Hooks.PostPush
-	}
-
-	return result
+	cfg.Prefix = cmp.Or(cfg.Prefix, "v")
+	cfg.Remote = cmp.Or(cfg.Remote, "origin")
+	return &cfg, nil
 }

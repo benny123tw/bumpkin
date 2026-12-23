@@ -1,0 +1,156 @@
+// Package hooks runs the shell commands configured for each release phase.
+package hooks
+
+import (
+	"bufio"
+	"context"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+)
+
+// Phase is the point of a release at which a hook runs.
+type Phase string
+
+// The hook phases.
+const (
+	PreTag   Phase = "pre-tag"
+	PostTag  Phase = "post-tag"
+	PostPush Phase = "post-push" // Fail-open: a failure is only a warning
+)
+
+// Context is the release information that hooks receive as environment variables.
+type Context struct {
+	Version         string
+	PreviousVersion string
+	TagName         string
+	Prefix          string
+	Remote          string
+	CommitHash      string
+	DryRun          bool
+}
+
+func (c Context) env() []string {
+	return []string{
+		"BUMPKIN_VERSION=" + c.Version,
+		"BUMPKIN_PREVIOUS_VERSION=" + c.PreviousVersion,
+		"BUMPKIN_TAG=" + c.TagName,
+		"BUMPKIN_PREFIX=" + c.Prefix,
+		"BUMPKIN_REMOTE=" + c.Remote,
+		"BUMPKIN_COMMIT=" + c.CommitHash,
+		"BUMPKIN_DRY_RUN=" + strconv.FormatBool(c.DryRun),
+		"VERSION=" + c.Version,
+		"TAG=" + c.TagName,
+	}
+}
+
+// shell returns the command that runs a hook, or nil if the hook is blank.
+func shell(ctx context.Context, command string, hookCtx Context) *exec.Cmd {
+	if strings.TrimSpace(command) == "" {
+		return nil
+	}
+	name, flag := "sh", "-c"
+	if runtime.GOOS == "windows" {
+		name, flag = "cmd", "/C"
+	}
+	cmd := exec.CommandContext(ctx, name, flag, command)
+	cmd.Env = append(os.Environ(), hookCtx.env()...)
+	return cmd
+}
+
+func run(ctx context.Context, command string, hookCtx Context) error {
+	cmd := shell(ctx, command, hookCtx)
+	if cmd == nil {
+		return nil
+	}
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("hook '%s' failed: hook failed: %w", command, err)
+	}
+	return nil
+}
+
+// Run runs commands in order on this process's stdout and stderr, stopping at the first failure.
+func Run(ctx context.Context, commands []string, hookCtx Context) error {
+	for _, command := range commands {
+		if err := run(ctx, command, hookCtx); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// RunFailOpen runs every command in order and returns a warning for each failure.
+func RunFailOpen(ctx context.Context, commands []string, hookCtx Context) (warnings []string) {
+	for _, command := range commands {
+		if err := run(ctx, command, hookCtx); err != nil {
+			warnings = append(warnings, err.Error())
+		}
+	}
+	return warnings
+}
+
+// OutputLine is one line of hook output, without its newline.
+type OutputLine struct {
+	Text   string
+	Stderr bool
+}
+
+// Stream starts a command and returns its output lines and its result.
+//
+// The result arrives after the last line has been sent, and both channels are then
+// closed. The caller must keep receiving lines: a full channel blocks the hook.
+func Stream(
+	ctx context.Context, command string, hookCtx Context,
+) (<-chan OutputLine, <-chan error) {
+	lines := make(chan OutputLine, 100)
+	done := make(chan error, 1)
+	go func() {
+		defer close(lines)
+		defer close(done)
+		done <- stream(shell(ctx, command, hookCtx), lines)
+	}()
+	return lines, done
+}
+
+func stream(cmd *exec.Cmd, lines chan<- OutputLine) error {
+	if cmd == nil {
+		return nil
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return fmt.Errorf("failed to create stdout pipe: %w", err)
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		return fmt.Errorf("failed to create stderr pipe: %w", err)
+	}
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("failed to start hook: %w", err)
+	}
+
+	var readers sync.WaitGroup
+	readers.Go(func() { sendLines(stdout, false, lines) })
+	readers.Go(func() { sendLines(stderr, true, lines) })
+	readers.Wait()
+
+	if err := cmd.Wait(); err != nil {
+		return fmt.Errorf("hook failed: %w", err)
+	}
+	return nil
+}
+
+func sendLines(pipe io.Reader, stderr bool, lines chan<- OutputLine) {
+	scanner := bufio.NewScanner(pipe)
+	for scanner.Scan() {
+		lines <- OutputLine{Text: scanner.Text(), Stderr: stderr}
+	}
+	if err := scanner.Err(); err != nil {
+		lines <- OutputLine{Text: fmt.Sprintf("[scanner error: %v]", err), Stderr: true}
+	}
+}

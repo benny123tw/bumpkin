@@ -3,246 +3,123 @@ package git
 import (
 	"errors"
 	"fmt"
-	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 
-	billy "github.com/go-git/go-billy/v5"
 	"github.com/go-git/go-billy/v5/osfs"
 	gogit "github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/config"
 	"github.com/go-git/go-git/v5/plumbing/cache"
-	"github.com/go-git/go-git/v5/storage"
 	"github.com/go-git/go-git/v5/storage/filesystem"
 	"github.com/go-git/go-git/v5/storage/filesystem/dotgit"
 )
 
-// Repository wraps a git repository
+// Repository wraps a git repository.
 type Repository struct {
-	Path string
-	repo *gogit.Repository
+	Path    string // Worktree root
+	repo    *gogit.Repository
+	storage *filesystem.Storage
 }
 
-// Open opens a git repository at the given path
+// Open opens the git repository that contains path, searching parent directories.
 func Open(path string) (*Repository, error) {
-	repo, root, err := openPlain(path, false)
+	r, err := open(path)
+	if errors.Is(err, gogit.ErrRepositoryNotExists) {
+		return nil, errors.New("not a git repository (or any of the parent directories)")
+	}
 	if err != nil {
-		if errors.Is(err, gogit.ErrRepositoryNotExists) {
-			return nil, fmt.Errorf("not a git repository: %s", path)
-		}
 		return nil, fmt.Errorf("failed to open repository: %w", err)
 	}
-
-	return &Repository{
-		Path: root,
-		repo: repo,
-	}, nil
+	return r, nil
 }
 
-// OpenFromCurrent opens a git repository from the current working directory
-// It traverses up the directory tree to find the repository root
-func OpenFromCurrent() (*Repository, error) {
-	repo, root, err := openPlain(".", true)
-	if err != nil {
-		if errors.Is(err, gogit.ErrRepositoryNotExists) {
-			return nil, fmt.Errorf("not a git repository (or any of the parent directories)")
-		}
-		return nil, fmt.Errorf("failed to open repository: %w", err)
-	}
-
-	return &Repository{
-		Path: root,
-		repo: repo,
-	}, nil
-}
-
-// Raw returns the underlying go-git repository
-func (r *Repository) Raw() *gogit.Repository {
-	return r.repo
-}
-
-func openPlain(path string, detectDotGit bool) (*gogit.Repository, string, error) {
-	repo, err := gogit.PlainOpenWithOptions(path, &gogit.PlainOpenOptions{
-		DetectDotGit:          detectDotGit,
-		EnableDotGitCommonDir: true,
-	})
-	if err == nil {
-		root, rootErr := repositoryRoot(repo)
-		if rootErr != nil {
-			return nil, "", rootErr
-		}
-
-		return repo, root, nil
-	}
-
-	if !isWorktreeConfigExtensionError(err) {
-		return nil, "", err
-	}
-
-	return openPlainWithWorktreeConfigExtension(path, detectDotGit)
-}
-
-func repositoryRoot(repo *gogit.Repository) (string, error) {
-	wt, err := repo.Worktree()
-	if err != nil {
-		return "", fmt.Errorf("failed to get worktree: %w", err)
-	}
-
-	return wt.Filesystem.Root(), nil
-}
-
-func isWorktreeConfigExtensionError(err error) bool {
-	if !errors.Is(err, gogit.ErrUnsupportedExtensionRepositoryFormatVersion) &&
-		!errors.Is(err, gogit.ErrUnknownExtension) {
-		return false
-	}
-
-	return strings.Contains(strings.ToLower(err.Error()), "worktreeconfig")
-}
-
-func openPlainWithWorktreeConfigExtension(
-	path string,
-	detectDotGit bool,
-) (*gogit.Repository, string, error) {
-	gitDir, worktree, err := resolveGitDir(path, detectDotGit)
-	if err != nil {
-		return nil, "", err
-	}
-
-	repositoryFS, err := repositoryFilesystem(gitDir)
-	if err != nil {
-		return nil, "", err
-	}
-
-	storer := worktreeConfigStorer{
-		Storer: filesystem.NewStorage(repositoryFS, cache.NewObjectLRUDefault()),
-	}
-
-	repo, err := gogit.Open(storer, worktree)
-	if err != nil {
-		return nil, "", err
-	}
-
-	return repo, worktree.Root(), nil
-}
-
-type worktreeConfigStorer struct {
-	storage.Storer
-}
-
-func (s worktreeConfigStorer) Config() (*config.Config, error) {
-	cfg, err := s.Storer.Config()
+func open(path string) (*Repository, error) {
+	root, gitDir, err := findGitDir(path)
 	if err != nil {
 		return nil, err
 	}
 
-	if cfg.Raw != nil && cfg.Raw.HasSection("extensions") {
-		section := cfg.Raw.Section("extensions")
-		section.RemoveOption("worktreeConfig")
-		section.RemoveOption("worktreeconfig")
+	// A linked worktree keeps refs and objects in the main repository.
+	dir := osfs.New(gitDir)
+	common, err := os.ReadFile(filepath.Join(gitDir, "commondir"))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	repoFS := dotgit.NewRepositoryFilesystem(dir, nil)
+	if target := strings.TrimSpace(string(common)); target != "" {
+		repoFS = dotgit.NewRepositoryFilesystem(dir, osfs.New(resolvePath(gitDir, target)))
 	}
 
-	return cfg, nil
-}
-
-func resolveGitDir(path string, detectDotGit bool) (billy.Filesystem, billy.Filesystem, error) {
-	path, err := filepath.Abs(path)
+	// Without KeepDescriptors go-git reopens the packfile for every object it reads.
+	storage := filesystem.NewStorageWithOptions(
+		repoFS, cache.NewObjectLRUDefault(), filesystem.Options{KeepDescriptors: true},
+	)
+	worktree := osfs.New(root)
+	repo, err := gogit.Open(tolerantStorage{storage}, worktree)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
+	return &Repository{Path: worktree.Root(), repo: repo, storage: storage}, nil
+}
 
-	// If detecting and the entry point is a file, start from its directory.
-	// Every parent reached by the walk below is already a directory.
-	if info, statErr := os.Stat(path); statErr == nil && !info.IsDir() && detectDotGit {
-		path = filepath.Dir(path)
+// tolerantStorage hides the worktreeConfig extension, which go-git refuses to open. The
+// extension only adds a per-worktree config file, so refs and objects are unaffected.
+type tolerantStorage struct{ *filesystem.Storage }
+
+func (s tolerantStorage) Config() (*config.Config, error) {
+	cfg, err := s.Storage.Config()
+	if err == nil && cfg.Raw != nil && cfg.Raw.HasSection("extensions") {
+		cfg.Raw.Section("extensions").RemoveOption("worktreeConfig")
 	}
+	return cfg, err
+}
 
+// findGitDir walks up from path to the worktree root and returns it with its git directory.
+func findGitDir(path string) (root, gitDir string, err error) {
+	root, err = filepath.Abs(path)
+	if err != nil {
+		return "", "", err
+	}
 	for {
-		worktree := osfs.New(path)
-		gitPath := filepath.Join(path, ".git")
-		info, statErr := os.Stat(gitPath)
-		if statErr == nil {
-			if info.IsDir() {
-				return osfs.New(gitPath), worktree, nil
-			}
-
-			gitDir, readErr := readGitDirFile(gitPath, path)
-			if readErr != nil {
-				return nil, nil, readErr
-			}
-
-			return osfs.New(gitDir), worktree, nil
+		gitDir = filepath.Join(root, gogit.GitDirName)
+		info, err := os.Stat(gitDir)
+		if err == nil && info.IsDir() {
+			return root, gitDir, nil
 		}
-		if !os.IsNotExist(statErr) {
-			return nil, nil, statErr
+		if err == nil {
+			gitDir, err = readGitFile(gitDir)
+			return root, gitDir, err
 		}
-		if !detectDotGit {
-			return nil, nil, gogit.ErrRepositoryNotExists
+		if !errors.Is(err, fs.ErrNotExist) {
+			return "", "", err
 		}
-
-		parent := filepath.Dir(path)
-		if parent == path {
-			return nil, nil, gogit.ErrRepositoryNotExists
+		parent := filepath.Dir(root)
+		if parent == root {
+			return "", "", gogit.ErrRepositoryNotExists
 		}
-		path = parent
+		root = parent
 	}
 }
 
-func readGitDirFile(gitPath, worktreePath string) (string, error) {
-	content, err := os.ReadFile(gitPath)
+// readGitFile returns the git directory that a .git file (linked worktree or submodule) points to.
+func readGitFile(path string) (string, error) {
+	content, err := os.ReadFile(path)
 	if err != nil {
 		return "", err
 	}
-
-	line := strings.TrimSpace(strings.SplitN(string(content), "\n", 2)[0])
-	gitDir, ok := strings.CutPrefix(line, "gitdir: ")
+	line, _, _ := strings.Cut(string(content), "\n")
+	target, ok := strings.CutPrefix(line, "gitdir: ")
 	if !ok {
-		return "", fmt.Errorf(".git file has no gitdir prefix")
+		return "", errors.New(".git file has no gitdir prefix")
 	}
-
-	gitDir = strings.TrimSpace(gitDir)
-	if filepath.IsAbs(gitDir) {
-		return gitDir, nil
-	}
-
-	return filepath.Join(worktreePath, gitDir), nil
+	return resolvePath(filepath.Dir(path), strings.TrimSpace(target)), nil
 }
 
-func repositoryFilesystem(gitDir billy.Filesystem) (billy.Filesystem, error) {
-	commonDir, err := commonDirectory(gitDir)
-	if err != nil {
-		return nil, err
+func resolvePath(base, target string) string {
+	if filepath.IsAbs(target) {
+		return target
 	}
-	if commonDir == nil {
-		return gitDir, nil
-	}
-
-	return dotgit.NewRepositoryFilesystem(gitDir, commonDir), nil
-}
-
-func commonDirectory(gitDir billy.Filesystem) (billy.Filesystem, error) {
-	file, err := gitDir.Open("commondir")
-	if os.IsNotExist(err) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	defer file.Close()
-
-	content, err := io.ReadAll(file)
-	if err != nil {
-		return nil, err
-	}
-
-	path := strings.TrimSpace(string(content))
-	if path == "" {
-		return nil, nil
-	}
-	if filepath.IsAbs(path) {
-		return osfs.New(path), nil
-	}
-
-	return osfs.New(filepath.Join(gitDir.Root(), path)), nil
+	return filepath.Join(base, target)
 }
