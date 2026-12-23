@@ -4,6 +4,7 @@ package version
 import (
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -93,14 +94,14 @@ func Bump(v Version, bumpType BumpType) Version {
 
 // bumpPrerelease increments the number of a "type.N" prerelease of the same type,
 // and otherwise starts at preType.0. A version whose prerelease is absent or not of
-// the form "type.N" moves to the next patch first.
+// the form "type.N", or whose N is the largest number, moves to the next patch first.
 func bumpPrerelease(v Version, preType string) Version {
 	next := Version{Major: v.Major, Minor: v.Minor, Patch: v.Patch, Prerelease: preType + ".0"}
 
 	current, number, _ := strings.Cut(v.Prerelease, ".")
-	n, err := strconv.Atoi(number)
+	n, err := strconv.ParseUint(number, 10, 64)
 	switch {
-	case err != nil || current == "":
+	case err != nil || current == "" || current == preType && n == math.MaxUint64:
 		next.Patch++
 	case current == preType:
 		next.Prerelease = fmt.Sprintf("%s.%d", preType, n+1)

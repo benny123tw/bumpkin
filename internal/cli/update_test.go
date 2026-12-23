@@ -140,7 +140,10 @@ func TestBrokenReleasesLeaveTheBinaryUntouched(t *testing.T) {
 }
 
 func TestUpdateOnlyGoesForward(t *testing.T) {
-	versions := []string{"0.9.0", "1.0.0-rc.1", "1.0.0", "v1.0.1", "1.10.0"} // In order
+	versions := []string{ // In order. Two only look like local builds
+		"0.9.0", "1.0.0-rc.1", "1.0.0-rc.20260101000000-abcdefabcdef", "1.0.0", "v1.0.1",
+		"1.0.2+build.20260101000000-abcdefabcdef", "1.10.0",
+	}
 	s := newServer(t)
 	for i, current := range versions {
 		for j, latest := range versions {
@@ -178,7 +181,14 @@ func TestUpdatePrompt(t *testing.T) {
 // directory, as Homebrew installs them.
 func TestUpdateRefuses(t *testing.T) {
 	s := newServer(t)
-	for _, current := range []string{"unknown", "(devel)", ""} {
+	for _, current := range []string{
+		"unknown", "(devel)", "",
+		"0.0.0-20260101000000-abcdefabcdef",         // No tag yet
+		"1.0.1-0.20260101000000-abcdefabcdef",       // Commits after v1.0.0
+		"1.0.0-rc.1.0.20260101000000-abcdefabcdef",  // Commits after v1.0.0-rc.1
+		"1.0.1-0.20260101000000-abcdefabcdef+dirty", // And changes
+		"1.0.0+dirty",
+	} {
 		u, _ := s.updaterFor(t, current, "linux-amd64")
 		stdout, _, err := execute(t, u.command(), "--check")
 		require.EqualError(t, err, "self-update unavailable for development builds")
@@ -228,15 +238,6 @@ func TestUpdateRefuses(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "No release found to update to.\n", stdout)
 	assert.Equal(t, "old", content(t, exe))
-}
-
-// A checkout with a tag builds with a pseudo-version, which parses as a release. The test
-// passes while the bug exists.
-func TestCounterexample_LocalBuildsAreUpdated(t *testing.T) {
-	u, exe := newServer(t).updaterFor(t, "1.0.1-0.20260101000000-abcdefabcdef+dirty", "linux-amd64")
-	_, _, err := execute(t, u.command(), "--yes")
-	require.NoError(t, err)
-	assert.NotEqual(t, "old", content(t, exe))
 }
 
 func TestUpdateIsRegistered(t *testing.T) {

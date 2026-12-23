@@ -233,13 +233,16 @@ func TestHooksGetTheCommit(t *testing.T) {
 	}
 }
 
-// This test documents an invariant that does not hold. It passes while the bug exists.
-func TestCounterexample_ReleaseOfAStableVersionReportsAnExistingTag(t *testing.T) {
+// TestReleaseNeedsAPrerelease covers a dry run too, which once promised the existing tag.
+func TestReleaseNeedsAPrerelease(t *testing.T) {
 	repo := gittest.New(t, "a")
-	repo.Git("tag", "v1.0.0")
-	_, err := Execute(
-		t.Context(),
-		Request{Repository: open(t, repo), BumpType: version.BumpRelease},
-	)
-	require.EqualError(t, err, `failed to create tag: tag "v1.0.0" already exists`)
+	for _, tag := range []string{"v1.0.0", "v1.1"} {
+		repo.Git("tag", tag)
+		for _, dryRun := range []bool{true, false} {
+			_, err := Execute(t.Context(), Request{
+				Repository: open(t, repo), BumpType: version.BumpRelease, DryRun: dryRun,
+			})
+			require.EqualError(t, err, "there is nothing to release: "+tag+" is not a prerelease")
+		}
+	}
 }

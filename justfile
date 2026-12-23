@@ -11,7 +11,7 @@ build:
 
 # Build with version info
 build-release version:
-    go build -ldflags "-X github.com/benny123tw/bumpkin/internal/cli.AppVersion={{version}} -X github.com/benny123tw/bumpkin/internal/cli.BuildDate=$(date -u +%Y-%m-%dT%H:%M:%SZ)" -o bin/bumpkin ./cmd/bumpkin
+    go build -ldflags "-X main.version={{version}} -X main.commit=$(git rev-parse --short HEAD) -X main.date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" -o bin/bumpkin ./cmd/bumpkin
 
 # Run the CLI (interactive mode)
 run *args:
