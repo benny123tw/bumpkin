@@ -91,6 +91,9 @@ func Execute(ctx context.Context, req Request) (*Result, error) {
 	if err := hooks.Run(ctx, req.PreTagHooks, hookCtx); err != nil {
 		return result, fmt.Errorf("pre-tag hook failed: %w", err)
 	}
+	if err := ctx.Err(); err != nil {
+		return result, fmt.Errorf("cancelled before the tag was created: %w", err)
+	}
 
 	if err := req.Repository.CreateTag(result.TagName, "Release "+result.TagName); err != nil {
 		return result, fmt.Errorf("failed to create tag: %w", err)

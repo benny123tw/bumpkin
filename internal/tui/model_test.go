@@ -8,7 +8,9 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -381,13 +383,47 @@ func TestRelease(t *testing.T) {
 func TestCancel(t *testing.T) {
 	t.Parallel()
 	repo := gittest.New(t, "a")
-	survivor := repo.Dir + ".survivor"
-	hook := "echo started; sleep 0.3; touch " + survivor
+	pidFile := repo.Dir + ".pid"
+	hook := "echo $$ > " + pidFile + "; echo started; exec sleep 60"
 	u := release(t, repo, executor.Request{PreTagHooks: []string{hook}}, "ctrl+c", "ctrl+c")
 	assert.Equal(t, stateError, u.state)
-	time.Sleep(600 * time.Millisecond)
-	assert.NoFileExists(t, survivor)
+	assert.Contains(t, u.text(), "hook cancelled by user")
 	assert.Empty(t, repo.Git("tag"))
+
+	content, err := os.ReadFile(pidFile)
+	require.NoError(t, err)
+	pid, err := strconv.Atoi(strings.TrimSpace(string(content)))
+	require.NoError(t, err)
+	process, err := os.FindProcess(pid)
+	require.NoError(t, err)
+	assert.Eventually(t, func() bool {
+		return process.Signal(syscall.Signal(0)) != nil
+	}, 10*time.Second, 10*time.Millisecond, "the hook still runs")
+}
+
+// TestCancelledHookHasNoSayAnyMore lets a hook report its result after the cancellation,
+// which happens if it ends at the same moment. No phase goes on, and the message stays.
+func TestCancelledHookHasNoSayAnyMore(t *testing.T) {
+	hook := []string{" "}
+	for i, next := range []tea.Msg{nil, tagCreatedMsg{}, tagPushedMsg{}} {
+		for _, result := range []error{nil, errors.New("hook failed: signal: killed")} {
+			u := newUI(
+				executor.Request{PreTagHooks: hook, PostTagHooks: hook, PostPushHooks: hook},
+				"1.2.3",
+				1,
+				30,
+			)
+			u.press("enter", "y")
+			for _, msg := range []tea.Msg{tagCreatedMsg{}, tagPushedMsg{}}[:i] {
+				u.send(hookDoneMsg{}, msg)
+			}
+			require.Equal(t, stateExecutingHooks, u.state, next)
+			u.press("ctrl+c", "ctrl+c")
+			model, cmd := u.Update(hookDoneMsg{result})
+			assert.Nil(t, cmd, "nothing else runs")
+			assert.Contains(t, ansi.Strip(model.View()), "hook cancelled by user")
+		}
+	}
 }
 
 // TestFinishedHooksAreReleased covers 1342797: the context of a hook does not outlive it.

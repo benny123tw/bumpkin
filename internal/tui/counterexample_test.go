@@ -1,7 +1,6 @@
 package tui
 
 import (
-	"errors"
 	"os"
 	"strings"
 	"testing"
@@ -17,7 +16,7 @@ import (
 )
 
 // These tests document invariants that do not hold. Each passes while the bug exists.
-// TestEveryReachableState finds two more.
+// TestEveryReachableState finds one more.
 
 func typeVersion(keys ...string) *ui {
 	return newUI(
@@ -63,14 +62,6 @@ func TestCounterexample_BreakingChangesAreNotMarked(t *testing.T) {
 		strings.Count(u.press("tab", "enter").text(), "BREAKING"),
 		"only in the message",
 	)
-}
-
-func TestCounterexample_CancellationTurnsIntoAFailure(t *testing.T) {
-	u := newUI(executor.Request{PreTagHooks: []string{"true"}}, "1.2.3", 1, 30)
-	u.press("enter", "y", "ctrl+c", "ctrl+c")
-	assert.Contains(t, u.text(), "hook cancelled by user")
-	u.send(hookDoneMsg{errors.New("hook failed: signal: killed")}) // What the killed hook reports
-	assert.NotContains(t, u.text(), "hook cancelled by user")
 }
 
 func TestCounterexample_OutputUndoesScrolling(t *testing.T) {

@@ -272,15 +272,11 @@ func TestEveryReachableState(t *testing.T) {
 			commits: 1, path: "enter y", within: release,
 			config: executor.Request{PreTagHooks: hooks, PostTagHooks: hook, PostPushHooks: hooks},
 			steps:  "pre-tag-0 pre-tag-1 tag post-tag-0 push post-push-0 post-push-1 ",
-			broken: map[string]string{
-				"nothing runs after an error or a cancellation": "enter y ctrl+c ctrl+c done",
-			},
 		},
 		"release without push": {
 			commits: 1, path: "enter y", within: release,
 			config: executor.Request{NoPush: true, PostTagHooks: hook, PostPushHooks: hook},
 			steps:  "tag post-tag-0 ",
-			broken: map[string]string{"an ended release stays ended": "enter y done ctrl+c ctrl+c done"},
 		},
 		"release without hooks": {
 			commits: 1, path: "enter y", within: release,

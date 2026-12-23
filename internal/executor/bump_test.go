@@ -204,10 +204,12 @@ func TestFailuresBeforeTheTag(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	_, err = Execute(ctx, Request{
-		Repository: open(t, repo), BumpType: version.BumpPatch, PreTagHooks: []string{"true"},
-	})
-	require.ErrorIs(t, err, context.Canceled)
+	for _, hooks := range [][]string{nil, {" "}, {"true"}} {
+		_, err = Execute(ctx, Request{
+			Repository: open(t, repo), BumpType: version.BumpPatch, PreTagHooks: hooks,
+		})
+		require.ErrorIs(t, err, context.Canceled)
+	}
 	assert.Equal(t, "v1.0.0", repo.Git("tag"))
 }
 

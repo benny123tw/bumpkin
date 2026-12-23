@@ -146,7 +146,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.hookPane.add(hooks.OutputLine(msg))
 		cmd = waitForLine(m.hookLines)
 	case hookDoneMsg:
-		cmd = m.finishHook(msg.err)
+		// A hook that was cancelled still reports its result.
+		if m.state == stateExecutingHooks {
+			cmd = m.finishHook(msg.err)
+		}
 	case tagCreatedMsg:
 		m.commitHash = msg.commitHash
 		cmd = m.startPhase(hooks.PostTag)
@@ -352,7 +355,6 @@ func (m Model) handleConfirmKey(key string) (tea.Model, tea.Cmd) {
 	case "n", "N":
 		m.state = stateVersionSelect
 	case "y", "Y":
-		m.state = stateExecuting
 		cmd := m.startPhase(hooks.PreTag)
 		return m, cmd
 	}
@@ -382,9 +384,11 @@ func (m *Model) startPhase(phase hooks.Phase) tea.Cmd {
 func (m *Model) finishPhase(phase hooks.Phase) tea.Cmd {
 	switch phase {
 	case hooks.PreTag:
+		m.state = stateExecuting
 		return m.createTag
 	case hooks.PostTag:
 		if !m.config.NoPush && m.hasRemote {
+			m.state = stateExecuting
 			return m.pushTag
 		}
 	case hooks.PostPush:
