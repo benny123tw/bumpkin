@@ -48,5 +48,3 @@ debug.log
 
 # Local planning files
 plans/
-.spectra/
-openspec/.vector-search.db*
