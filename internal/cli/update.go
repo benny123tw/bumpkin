@@ -268,6 +268,7 @@ func (u *updater) install(ctx context.Context, rel *release, exePath string) err
 		return fmt.Errorf("failed to download %s: %w", rel.assetName, err)
 	}
 	defer binary.Close()
+	// Not creativeprojects/go-selfupdate: it uses the unmaintained openpgp package (GO-2026-5932).
 	err = selfupdate.Apply(binary, selfupdate.Options{
 		TargetPath: exePath,
 		Checksum:   checksum,
