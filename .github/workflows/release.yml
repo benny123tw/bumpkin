@@ -23,6 +23,14 @@ jobs:
           go-version: "stable"
           cache: true
 
+      # The token needs write access to the contents of the tap. GoReleaser uses it only after
+      # it has published the release, and a rerun then fails because the files exist. So stop
+      # before that if the token is missing or expired.
+      - name: Check the Homebrew tap token
+        run: gh api repos/benny123tw/homebrew-tap --silent
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@v6
         with:
@@ -31,3 +39,4 @@ jobs:
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}

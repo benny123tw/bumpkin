@@ -28,6 +28,12 @@ wget -O- -nv https://raw.githubusercontent.com/benny123tw/bumpkin/HEAD/install.s
 bumpkin version
 ```
 
+### Homebrew (macOS and Linux)
+
+```bash
+brew install --cask benny123tw/tap/bumpkin
+```
+
 ### Go Install
 
 ```bash

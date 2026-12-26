@@ -198,10 +198,11 @@ func TestUpdateRefuses(t *testing.T) {
 
 	readOnly := filepath.Join(gittest.TempDir(t), "bin")
 	cellar := filepath.Join(gittest.TempDir(t), "Cellar/bumpkin/1.0.0")
+	caskroom := filepath.Join(gittest.TempDir(t), "usr/local/Caskroom/bumpkin/1.0.0")
 	homebrew := filepath.Join(gittest.TempDir(t), "opt/homebrew/bin")
 	for dir, reason := range map[string]string{
 		readOnly: "is not writable", cellar: "is managed by a package manager",
-		homebrew: "is managed by a package manager",
+		caskroom: "is managed by a package manager", homebrew: "is managed by a package manager",
 	} {
 		if dir == readOnly && os.Geteuid() == 0 {
 			continue // Root can write everywhere

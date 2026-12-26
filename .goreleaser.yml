@@ -71,6 +71,23 @@ changelog:
     - title: Others
       order: 999
 
+homebrew_casks:
+  - repository:
+      owner: benny123tw
+      name: homebrew-tap
+      token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
+    homepage: https://github.com/benny123tw/bumpkin
+    description: Semantic version tagger for git repositories
+    commit_msg_template: "build(cask): update {{ .ProjectName }} to {{ .Version }}"
+    skip_upload: auto # Only stable releases
+    hooks:
+      post:
+        # The binaries are not notarized, so macOS refuses to run them while they are quarantined.
+        install_steps: |
+          on_macos do
+            run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{ .StagedPath }}"]
+          end
+
 release:
   github:
     owner: benny123tw
