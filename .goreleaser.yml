@@ -26,19 +26,12 @@ builds:
       - -X main.version={{.Version}}
       - -X main.commit={{.ShortCommit}}
       - -X main.date={{.Date}}
-    binary: >-
-      {{ .ProjectName }}-
-      {{- if .IsSnapshot }}{{ .Branch }}-
-      {{- else }}{{- .Version }}-{{ end }}
-      {{- .Os }}-
-      {{- if eq .Arch "amd64" }}amd64
-      {{- else if eq .Arch "amd64_v1" }}amd64
-      {{- else }}{{ .Arch }}{{ end }}
-    no_unique_dist_dir: true
+    binary: bumpkin # The name of the command that the Homebrew cask installs
 
 archives:
   - formats: ["binary"]
-    name_template: "{{ .Binary }}"
+    # install.sh and `bumpkin update` look for these names.
+    name_template: "{{ .ProjectName }}-{{ .Version }}-{{ .Os }}-{{ .Arch }}"
     allow_different_binary_count: true
 
 checksum:

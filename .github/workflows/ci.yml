@@ -95,8 +95,10 @@ jobs:
         env:
           HOMEBREW_TAP_TOKEN: unused
 
-      - name: Show the Homebrew cask
-        run: cat dist/homebrew/Casks/bumpkin.rb
+      - name: Check that the Homebrew cask installs the command bumpkin
+        run: |
+          cat dist/homebrew/Casks/bumpkin.rb
+          test "$(grep -c ', target: "bumpkin"$' dist/homebrew/Casks/bumpkin.rb)" = 4
 
   dependency-check:
     name: Dependency Check

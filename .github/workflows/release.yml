@@ -23,11 +23,12 @@ jobs:
           go-version: "stable"
           cache: true
 
-      # The token needs write access to the contents of the tap. GoReleaser uses it only after
-      # it has published the release, and a rerun then fails because the files exist. So stop
-      # before that if the token is missing or expired.
+      # GoReleaser uses the token only after it has published the release, and a rerun then
+      # fails because the files exist. So first check that the token can write to the tap. The
+      # blob belongs to no commit, so it changes nothing there.
       - name: Check the Homebrew tap token
-        run: gh api repos/benny123tw/homebrew-tap --silent
+        if: ${{ !contains(github.ref_name, '-') }} # Prereleases do not update the tap
+        run: gh api repos/benny123tw/homebrew-tap/git/blobs -f content=test --silent
         env:
           GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
 
