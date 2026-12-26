@@ -100,27 +100,6 @@ jobs:
           cat dist/homebrew/Casks/bumpkin.rb
           test "$(grep -c ', target: "bumpkin"$' dist/homebrew/Casks/bumpkin.rb)" = 4
 
-      - name: TEMPORARY - install the cask with Homebrew on Linux
-        run: |
-          set -euo pipefail
-          eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
-          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_ANALYTICS=1 HOMEBREW_NO_ENV_HINTS=1
-          brew --version | head -1
-          version=$(sed -nE 's/^  version "(.*)"/\1/p' dist/homebrew/Casks/bumpkin.rb)
-          cp dist/bumpkin_linux_amd64*/bumpkin "dist/bumpkin-$version-linux-amd64"
-          tap="$(brew --repository)/Library/Taps/benny123tw/homebrew-tap"
-          mkdir -p "$tap/Casks"
-          sed -E "s#https://github.com/benny123tw/bumpkin/releases/download/[^/]*/#file://$PWD/dist/#" dist/homebrew/Casks/bumpkin.rb > "$tap/Casks/bumpkin.rb"
-          git -C "$tap" init -q && git -C "$tap" add -A
-          git -C "$tap" -c user.name=ci -c user.email=ci@example.invalid commit -qm test
-          brew trust --cask benny123tw/tap/bumpkin || true
-          brew install --cask benny123tw/tap/bumpkin
-          ls -l "$(command -v bumpkin)"
-          bumpkin version
-          bumpkin update || echo "update exit $?"
-          brew style --cask benny123tw/tap/bumpkin || echo "style exit $?"
-          brew uninstall --cask bumpkin
-
   dependency-check:
     name: Dependency Check
     runs-on: ubuntu-latest
