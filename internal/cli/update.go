@@ -31,7 +31,8 @@ const (
 
 // packageManagerPaths are parts of the path of a binary that a package manager owns.
 var packageManagerPaths = []string{
-	"/Cellar/",          // Homebrew (Intel default and casks)
+	"/Cellar/",          // Homebrew formulas (Intel)
+	"/Caskroom/",        // Homebrew casks (Intel)
 	"/opt/homebrew/",    // Homebrew (Apple Silicon)
 	"/home/linuxbrew/",  // Linuxbrew
 	"/nix/store/",       // Nix

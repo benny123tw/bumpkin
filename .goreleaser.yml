@@ -26,19 +26,12 @@ builds:
       - -X main.version={{.Version}}
       - -X main.commit={{.ShortCommit}}
       - -X main.date={{.Date}}
-    binary: >-
-      {{ .ProjectName }}-
-      {{- if .IsSnapshot }}{{ .Branch }}-
-      {{- else }}{{- .Version }}-{{ end }}
-      {{- .Os }}-
-      {{- if eq .Arch "amd64" }}amd64
-      {{- else if eq .Arch "amd64_v1" }}amd64
-      {{- else }}{{ .Arch }}{{ end }}
-    no_unique_dist_dir: true
+    binary: bumpkin # The name of the command that the Homebrew cask installs
 
 archives:
   - formats: ["binary"]
-    name_template: "{{ .Binary }}"
+    # install.sh and `bumpkin update` look for these names.
+    name_template: "{{ .ProjectName }}-{{ .Version }}-{{ .Os }}-{{ .Arch }}"
     allow_different_binary_count: true
 
 checksum:
@@ -70,6 +63,23 @@ changelog:
       order: 5
     - title: Others
       order: 999
+
+homebrew_casks:
+  - repository:
+      owner: benny123tw
+      name: homebrew-tap
+      token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
+    homepage: https://github.com/benny123tw/bumpkin
+    description: Semantic version tagger for git repositories
+    commit_msg_template: "build(cask): update {{ .ProjectName }} to {{ .Version }}"
+    skip_upload: auto # Only stable releases
+    hooks:
+      post:
+        # The binaries are not notarized, so macOS refuses to run them while they are quarantined.
+        install_steps: |
+          on_macos do
+            run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{ .StagedPath }}"]
+          end
 
 release:
   github:
