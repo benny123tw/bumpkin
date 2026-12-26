@@ -27,8 +27,9 @@ jobs:
       # fails because the files exist. So first check that the token can write to the tap. The
       # blob belongs to no commit, so it changes nothing there.
       - name: Check the Homebrew tap token
-        if: ${{ !contains(github.ref_name, '-') }} # Prereleases do not update the tap
-        run: gh api repos/benny123tw/homebrew-tap/git/blobs -f content=test --silent
+        run: |
+          # Prereleases do not update the tap. A hyphen after a plus is only build metadata.
+          [[ "${GITHUB_REF_NAME%%+*}" == *-* ]] || gh api repos/benny123tw/homebrew-tap/git/blobs -f content=test --silent
         env:
           GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
 
