@@ -117,3 +117,12 @@ jobs:
         run: |
           go install golang.org/x/vuln/cmd/govulncheck@latest
           govulncheck ./...
+
+  tap-token:
+    name: Tap token
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the Homebrew tap token
+        run: gh api repos/benny123tw/homebrew-tap/git/blobs -f content=test --silent
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
